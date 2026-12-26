@@ -52,18 +52,6 @@ export function pip(ctx: CanvasRenderingContext2D, suit: Suit, x: number, y: num
 
 const CW = 256, CH = 360;
 // pip layouts in card-local fractions (x 0..1, y 0..1); negative = upside-down pip
-const LAYOUT: Record<number, [number, number][]> = {
-  2: [[0.5, 0.24], [0.5, -0.76]],
-  3: [[0.5, 0.24], [0.5, 0.5], [0.5, -0.76]],
-  4: [[0.34, 0.24], [0.66, 0.24], [0.34, -0.76], [0.66, -0.76]],
-  5: [[0.34, 0.24], [0.66, 0.24], [0.5, 0.5], [0.34, -0.76], [0.66, -0.76]],
-  6: [[0.34, 0.24], [0.66, 0.24], [0.34, 0.5], [0.66, 0.5], [0.34, -0.76], [0.66, -0.76]],
-  7: [[0.34, 0.24], [0.66, 0.24], [0.5, 0.37], [0.34, 0.5], [0.66, 0.5], [0.34, -0.76], [0.66, -0.76]],
-  8: [[0.34, 0.24], [0.66, 0.24], [0.5, 0.37], [0.34, 0.5], [0.66, 0.5], [0.5, -0.63], [0.34, -0.76], [0.66, -0.76]],
-  9: [[0.34, 0.22], [0.66, 0.22], [0.34, 0.41], [0.66, 0.41], [0.5, 0.5], [0.34, -0.59], [0.66, -0.59], [0.34, -0.78], [0.66, -0.78]],
-  10: [[0.34, 0.22], [0.66, 0.22], [0.5, 0.315], [0.34, 0.41], [0.66, 0.41], [0.34, -0.59], [0.66, -0.59], [0.5, -0.685], [0.34, -0.78], [0.66, -0.78]],
-};
-
 function roundRect(ctx: CanvasRenderingContext2D, x: number, y: number, w: number, h: number, r: number) {
   ctx.beginPath();
   ctx.moveTo(x + r, y); ctx.arcTo(x + w, y, x + w, y + h, r); ctx.arcTo(x + w, y + h, x, y + h, r);
@@ -71,10 +59,11 @@ function roundRect(ctx: CanvasRenderingContext2D, x: number, y: number, w: numbe
 }
 
 function drawFace(ctx: CanvasRenderingContext2D, rank: number, suit: Suit) {
-  ctx.fillStyle = '#fbfaf6';
+  // Casino jumbo-index face: crisp white, bold dark border, huge corner rank + suit, giant center rank over a big suit.
+  ctx.fillStyle = '#ffffff';
   roundRect(ctx, 3, 3, CW - 6, CH - 6, 18); ctx.fill();
-  ctx.lineWidth = 4; ctx.strokeStyle = '#1b1d22';
-  roundRect(ctx, 3, 3, CW - 6, CH - 6, 18); ctx.stroke();
+  ctx.lineWidth = 7; ctx.strokeStyle = '#14161b';
+  roundRect(ctx, 4, 4, CW - 8, CH - 8, 18); ctx.stroke();
   const label = rankShort(rank);
   const col = SUIT_COLOR[suit];
   const corner = (flip: boolean) => {
@@ -82,33 +71,19 @@ function drawFace(ctx: CanvasRenderingContext2D, rank: number, suit: Suit) {
     if (flip) { ctx.translate(CW, CH); ctx.rotate(Math.PI); }
     ctx.fillStyle = col;
     ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
-    ctx.font = 'bold ' + (label === '10' ? 54 : 64) + 'px Arial, Helvetica, sans-serif';
-    ctx.fillText(label, 40, 52);
-    pip(ctx, suit, 40, 108, 40);
+    ctx.font = '900 ' + (label === '10' ? 92 : 112) + 'px Arial, Helvetica, sans-serif';
+    ctx.fillText(label, label === '10' ? 58 : 52, 66);
+    pip(ctx, suit, label === '10' ? 58 : 52, 150, 62);
     ctx.restore();
   };
   corner(false); corner(true);
-  if (rank >= 11) {
-    // face cards: big letter inside a gold-lined panel
-    ctx.strokeStyle = '#b8923f'; ctx.lineWidth = 4;
-    roundRect(ctx, 74, 70, CW - 148, CH - 140, 10); ctx.stroke();
-    ctx.fillStyle = col;
-    ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
-    ctx.font = 'bold 120px Georgia, "Times New Roman", serif';
-    ctx.fillText(label, CW / 2, CH / 2 - 22);
-    pip(ctx, suit, CW / 2, CH / 2 + 70, 64);
-  } else if (rank === 14) {
-    pip(ctx, suit, CW / 2, CH / 2, 150);
-  } else {
-    for (const [fx, fy] of LAYOUT[rank]) {
-      const up = fy > 0;
-      ctx.save();
-      ctx.translate(fx * CW, (up ? fy : -fy) * CH);
-      if (!up) ctx.rotate(Math.PI);
-      pip(ctx, suit, 0, 0, 58);
-      ctx.restore();
-    }
-  }
+  // giant center: big rank in the upper middle, big suit below it
+  ctx.fillStyle = col;
+  ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  ctx.font = '900 ' + (label === '10' ? 118 : 140) + 'px Arial, Helvetica, sans-serif';
+  ctx.lineWidth = 3; ctx.strokeStyle = col;
+  ctx.fillText(label, CW / 2, CH / 2 - 52);
+  pip(ctx, suit, CW / 2, CH / 2 + 72, 118);
 }
 
 export interface CardAtlas { texture: THREE.CanvasTexture; uv(card: Card): [number, number] }

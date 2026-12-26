@@ -25,6 +25,11 @@ A standalone Let It Ride poker table for the Meta Quest browser (and phones/desk
 - Showdown: a result badge above each spot (e.g. `WIN · Flush 8:1 · +$450` or `NO WIN`), and all hands + the round net in the status bar and on the board.
 - Phone portrait: while seated, the camera glides to the seat of the hand being decided, and returns to the center overview at showdown. Tap a seat pill to look somewhere else. Desktop keeps the wide overview.
 
+## Card readability
+- **Card tray (phone/desktop HUD, hidden in VR):** during decisions a tray above the bottom buttons shows the active hand label (e.g. `LEFT · HAND 1/3`), its 3 big cards (50x70 px on a 390 px phone) and the 2 shared cards (crimson backs until they flip). At showdown it lists the 2 shared cards and every hand with its 3 cards and result badge. Hidden while betting.
+- **3D cards** use casino jumbo-index faces (huge corner rank + suit, giant center rank + suit, bold dark border) and are ~15-20% bigger, so they read at table distance on desktop and Quest 2/3.
+- The card shoe sits at the left dealer corner, clear of the left spot's BET 1 circle.
+
 ## Rules
 1. Pick a chip ($5 / $25 / $100) and press DEAL: three equal bets go into circles 1, 2 and $.
 2. You get 3 cards face up, 2 community cards face down. Pull back bet 1 or let it ride.

@@ -2,7 +2,7 @@
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
-import { Game, parseCard, money, START_BANKROLL, type Card } from './rules';
+import { Game, parseCard, money, START_BANKROLL, rankShort, type Card } from './rules';
 import { cardAtlas, cardBackTexture, feltTexture, Board, buttonTexture, shadowTexture, stoneTexture, loungeEnvironment, type ButtonStyle } from './textures';
 import { Sfx } from './audio';
 
@@ -29,10 +29,10 @@ const SHOE_POS = new THREE.Vector3(0.5, FELT_Y + 0.06, -0.1);
 type SpotId = 'left' | 'center' | 'right';
 interface SpotLayout { spot: SpotId; x: number; z: number; rot: number; scale: number }
 function spotLayouts(n: number): SpotLayout[] {
-  if (n === 1) return [{ spot: 'center', x: 0, z: 0, rot: 0, scale: 1 }];
-  const side = (spot: SpotId, sgn: number): SpotLayout => ({ spot, x: sgn * 0.5, z: 0.035, rot: -sgn * 0.2, scale: 0.64 });
+  if (n === 1) return [{ spot: 'center', x: 0, z: 0, rot: 0, scale: 1.15 }];
+  const side = (spot: SpotId, sgn: number): SpotLayout => ({ spot, x: sgn * 0.5, z: 0.035, rot: -sgn * 0.2, scale: 0.76 });
   if (n === 2) return [side('left', -1), side('right', 1)];
-  return [side('left', -1), { spot: 'center', x: 0, z: -0.005, rot: 0, scale: 0.64 }, side('right', 1)];
+  return [side('left', -1), { spot: 'center', x: 0, z: -0.005, rot: 0, scale: 0.76 }, side('right', 1)];
 }
 // local spot coordinates (relative to the classic single layout) -> world
 function spotPoint(L: SpotLayout, lx: number, lz: number) {
@@ -106,9 +106,11 @@ function seatBase(id: SeatId) {
   const multi = game.handCount > 1;
   const side = multi ? 0.42 : 0.7;
   const x = id === 'left' ? -side : id === 'right' ? side : 0;
-  // portrait + multi-hand: center seat steps back so all 3 spots fit the narrow view
+  // portrait + multi-hand: center seat steps back so all 3 spots fit the narrow view;
+  // left/right seats move closer so the focused hand's 3D cards read bigger
   const back = p && multi && id === 'center' ? 0.8 : 0;
-  return new THREE.Vector3(x, (p ? 1.5 : 1.5) + back * 0.25, (p ? 1.5 : 1.5) + back);
+  const closer = p && multi && id !== 'center' ? 0.32 : 0;
+  return new THREE.Vector3(x, 1.5 + back * 0.25 - closer * 0.3, 1.5 + back - closer);
 }
 function seatedPos(id: SeatId, z: number) {
   const base = seatBase(id);
@@ -131,6 +133,7 @@ function seatAngles(id: SeatId) {
   const a = lookAngles(pos, seatTarget(id));
   // portrait: aim a touch lower so the cards + bet circles sit in the open band between the HUD bars
   if (isPortrait()) a.pitch -= 0.005; // portrait: keep the board just under the seat pills
+  if (isPortrait() && game.handCount > 1 && seat !== 'center') a.pitch += 0.2; // side seats sit closer: tilt up so the board drops below the seat pills
   else a.pitch += 0.035; // desktop: drop the board below the top HUD so its title is fully visible
   return a;
 }
@@ -359,7 +362,7 @@ async function loadModels() {
   tray.position.set(-0.5, FELT_Y, -0.06);
   tray.rotation.y = 0.35;
   tray.scale.setScalar(0.62);
-  shoe.position.set(0.5, FELT_Y, -0.1);
+  shoe.position.set(0.37, FELT_Y, -0.24); // pushed toward the left dealer corner (table is rotated), clear of the left spot's BET 1
   shoe.rotation.y = Math.PI + 0.3; // mouth toward the player
   scene.add(tray, shoe);
   for (const x of [-2.3, 2.3]) {
@@ -388,7 +391,7 @@ function drawFeltMarks(n: number) {
     for (const c of CIRCLES) circles.push({ ...spotPoint(L, c.x, c.z), label: c.label });
     for (const p of PLAYER_SLOTS) slots.push({ ...spotPoint(L, p.x, p.z), w: (CARD_W + 0.012) * L.scale, h: (CARD_H + 0.012) * L.scale });
   }
-  const cs = n === 1 ? 1 : 0.8;
+  const cs = n === 1 ? 1.1 : 0.95;
   for (const p of COMM_SLOTS) slots.push({ x: p.x * cs, z: p.z, w: (CARD_W + 0.012) * cs, h: (CARD_H + 0.012) * cs });
   const mat = feltMarks.material as THREE.MeshBasicMaterial;
   mat.map?.dispose();
@@ -677,7 +680,7 @@ function holePose(L: SpotLayout, i: number) {
   return { x: p.x, z: p.z, rot: L.rot, scale: L.scale };
 }
 function commPose(i: number) {
-  const cs = game.handCount === 1 ? 1 : 0.8;
+  const cs = game.handCount === 1 ? 1.1 : 0.95;
   return { x: COMM_SLOTS[i].x * cs, z: COMM_SLOTS[i].z, rot: 0, scale: cs };
 }
 
@@ -828,6 +831,53 @@ function act(a: Action) {
   }
 }
 
+
+// ---------- HUD card tray (phone/desktop readability; hidden in VR) ----------
+const SUIT_GLYPH: Record<string, string> = { S: '♠', H: '♥', D: '♦', C: '♣' };
+function pcHtml(key: string | null, win = false) {
+  if (!key) return '<div class="pc back" data-card="back" aria-label="face-down card"></div>';
+  const suit = key.slice(-1), rank = key.slice(0, -1);
+  const red = suit === 'H' || suit === 'D';
+  return '<div class="pc' + (red ? ' red' : '') + (win ? ' win' : '') + '" data-card="' + key + '"><b>' + rank + '</b><i>' + SUIT_GLYPH[suit] + '</i></div>';
+}
+let traySig = '';
+function updateTray() {
+  const tray = $('tray');
+  const p = game.phase;
+  const showIt = !busy && game.spots.length > 0 && (p === 'decision1' || p === 'decision2' || p === 'showdown');
+  tray.hidden = !showIt;
+  if (!showIt) { traySig = ''; positionTray(); return; }
+  const comm = game.community.map((c, i) => (game.revealed[i] ? rankKey(c) : null));
+  let html = '';
+  if (p === 'showdown') {
+    html = '<div class="traybox show"><div class="srow comm"><span class="sname">SHARED</span><div class="grp">' + comm.map((k) => pcHtml(k)).join('') + '</div></div>';
+    for (const st of game.spots) {
+      const r = st.result;
+      const win = Boolean(r && r.hand.odds > 0);
+      const winning = new Set(win && r ? r.hand.winning : []);
+      const cards = st.cards.map((c, i) => pcHtml(rankKey(c), winning.has(i))).join('');
+      const badge = win && r ? r.hand.name + ' +' + money(r.returned) : 'No win';
+      html += '<div class="srow" data-spot="' + st.spot + '"><span class="sname">' + st.spot.toUpperCase() + '</span><div class="grp">' + cards + '</div><span class="badge ' + (win ? 'win' : 'lose') + '">' + badge + '</span></div>';
+    }
+    html += '</div>';
+  } else {
+    const cur = game.current ?? game.spots[0];
+    const idx = game.spots.indexOf(cur);
+    const label = game.spots.length > 1 ? cur.spot.toUpperCase() + '<small>HAND ' + (idx + 1) + '/' + game.spots.length + '</small>' : 'YOUR<small>CARDS</small>';
+    html = '<div class="traybox"><div class="tlabel" data-spot="' + cur.spot + '">' + label + '</div><div class="grp">' + cur.cards.map((c) => pcHtml(rankKey(c))).join('') + '</div>' +
+      '<div class="div"></div><div class="col"><div class="grp">' + comm.map((k) => pcHtml(k)).join('') + '</div><div class="clbl">SHARED</div></div></div>';
+  }
+  const sig = p + html;
+  if (sig !== traySig) { traySig = sig; tray.innerHTML = html; }
+  tray.classList.toggle('show', p === 'showdown');
+  positionTray();
+}
+function positionTray() {
+  const bottom = $('bottom').getBoundingClientRect();
+  document.documentElement.style.setProperty('--tray-bottom', Math.round(innerHeight - bottom.top + 6) + 'px');
+}
+function rankKey(c: Card) { return rankShort(c.rank) + c.suit; }
+
 // ---------- UI sync ----------
 const banner = $('banner');
 function refresh() {
@@ -922,6 +972,7 @@ function refresh() {
     banner.textContent = game.result.text;
     banner.classList.toggle('lose', game.result.hand.odds === 0);
   } else banner.hidden = true;
+  updateTray();
 }
 
 // ---------- pointer input (mouse / touch), phone + desktop ----------

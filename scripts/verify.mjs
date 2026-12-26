@@ -91,6 +91,40 @@ function hudLayout(page) {
   });
 }
 
+
+// HUD card tray: visibility, exact cards, sizes, and overlaps with the rest of the HUD
+function trayInfo(page) {
+  return page.evaluate(() => {
+    const tray = document.getElementById('tray');
+    const vis = !tray.hidden && getComputedStyle(tray).display !== 'none';
+    const box = tray.querySelector('.traybox');
+    const cards = (root) => [...root.querySelectorAll('.pc')].map((c) => c.dataset.card);
+    const sizes = [...tray.querySelectorAll('.pc')].map((c) => { const r = c.getBoundingClientRect(); return [Math.round(r.width), Math.round(r.height)]; });
+    const label = tray.querySelector('.tlabel');
+    const rows = [...tray.querySelectorAll('.srow[data-spot]')].map((row) => ({ spot: row.dataset.spot, cards: cards(row), badge: row.querySelector('.badge')?.textContent.trim() ?? '' }));
+    const comm = tray.querySelector('.srow.comm');
+    const cols = tray.querySelectorAll('.col .pc');
+    const tr = box ? box.getBoundingClientRect() : null;
+    const others = [...document.querySelectorAll('#top button, #top .stat, #bottom button, #bottom .chip, #viewbar button, #stick, #hands button')].filter((e) => e.getBoundingClientRect().width > 0 && !e.hidden && getComputedStyle(e).visibility !== 'hidden');
+    const hits = [];
+    if (tr && vis) for (const e of others) {
+      const b = e.getBoundingClientRect();
+      if (tr.left < b.right - 1 && b.left < tr.right - 1 && tr.top < b.bottom - 1 && b.top < tr.bottom - 1) hits.push(e.id || e.dataset.seat || e.dataset.unit || e.textContent.trim());
+    }
+    const off = tr && vis ? (tr.left < -0.5 || tr.right > innerWidth + 0.5 || tr.top < -0.5 || tr.bottom > innerHeight + 0.5) : false;
+    // cards inside the tray must not overlap each other
+    const pcs = [...tray.querySelectorAll('.pc')].map((c) => c.getBoundingClientRect());
+    let cardOverlap = 0;
+    for (let i = 0; i < pcs.length; i++) for (let j = i + 1; j < pcs.length; j++) {
+      const a = pcs[i], b = pcs[j];
+      if (a.left < b.right - 1 && b.left < a.right - 1 && a.top < b.bottom - 1 && b.top < a.bottom - 1) cardOverlap++;
+    }
+    return { vis, label: label ? label.textContent.replace(/\\s+/g, ' ').trim() : '', spot: label?.dataset.spot ?? null,
+      hand: label ? cards(label.parentElement.querySelector('.grp')) : [], shared: comm ? cards(comm) : [...cols].map((c) => c.dataset.card),
+      rows, sizes, hits, off, cardOverlap, rect: tr ? { l: Math.round(tr.left), r: Math.round(tr.right), t: Math.round(tr.top), b: Math.round(tr.bottom) } : null };
+  });
+}
+
 // HTTP checks on the page and models
 for (const rel of ['', 'models/poker-table.glb', 'models/casino-props.glb']) {
   const u = new URL(rel, url).href;
@@ -119,6 +153,7 @@ try {
     await tap('#hands [data-hands="3"]');
     s = await state(page);
     check(label + ': 1h / 2h / 3h switching works while betting ($75 / $150 / $225)', c1 && c2 && s.handCount === 3 && s.dealCost === 225);
+    { const t = await trayInfo(page); check(label + ': card tray hidden while betting', !t.vis, 'visible=' + t.vis); }
     await page.evaluate((r) => window.__LIR__.rig(r), RIG3);
     await tap('#deal');
     await waitIdle(page, 'decision1');
@@ -133,6 +168,19 @@ try {
     check(label + ': draw calls < 150 during 3-hand round', s.drawCalls < 150, 'drawCalls=' + s.drawCalls + ', triangles=' + s.triangles);
     if (label === 'desktop') await page.screenshot({ path: path.join(proofDir, 'desktop-3hand.png') });
     if (shotDecision) await page.screenshot({ path: path.join(proofDir, shotDecision) });
+    {
+      const t = await trayInfo(page);
+      const cur = s.spots.find((x) => x.spot === s.currentSpot);
+      check(label + ': card tray visible in decision1', t.vis);
+      check(label + ': decision1 tray shows the active hand label + its exact 3 cards', t.spot === s.currentSpot && t.hand.join() === cur.cards.join() && /HAND 1\/3/.test(t.label), t.label + ' ' + t.hand.join(' ') + ' vs ' + cur.cards.join(' '));
+      check(label + ': decision1 tray shows 2 face-down shared cards', t.shared.join() === 'back,back', t.shared.join());
+      if (label === 'phone') check('phone: decision tray cards are big (44-52 x 62-72 px)', t.sizes.length === 5 && t.sizes.every(([w, h]) => w >= 44 && w <= 52 && h >= 62 && h <= 72), JSON.stringify(t.sizes));
+      check(label + ': decision1 tray on screen, no HUD overlap, cards do not overlap', !t.off && t.hits.length === 0 && t.cardOverlap === 0, JSON.stringify({ off: t.off, hits: t.hits, cardOverlap: t.cardOverlap, rect: t.rect }));
+      if (label === 'phone') {
+        const xr = await page.evaluate(() => { document.body.classList.add('xr'); const d = getComputedStyle(document.getElementById('tray')).display; document.body.classList.remove('xr'); return { d, back: getComputedStyle(document.getElementById('tray')).display }; });
+        check('phone: card tray hidden in VR (body.xr) and back after', xr.d === 'none' && xr.back !== 'none', JSON.stringify(xr));
+      }
+    }
     if (label === 'phone') {
       const vw = await view(page);
       check('phone: decision glides to the left seat for hand 1/3', vw.mode === 'sit' && vw.seat === 'left', 'seat=' + vw.seat);
@@ -149,6 +197,15 @@ try {
     await tap('#ride'); await waitIdle(page, 'decision2');
     s = await state(page);
     check(label + ': after last decision 1, community card 1 flips and decision 2 starts at left', s.phase === 'decision2' && s.revealed[0] && !s.revealed[1] && s.currentSpot === 'left', s.message);
+    {
+      await page.waitForTimeout(500);
+      const t = await trayInfo(page);
+      const cur = s.spots.find((x) => x.spot === s.currentSpot);
+      check(label + ': card tray visible in decision2', t.vis);
+      check(label + ': decision2 tray shows the active hand label + its exact 3 cards', t.spot === s.currentSpot && t.hand.join() === cur.cards.join() && /HAND 1\/3/.test(t.label), t.label + ' ' + t.hand.join(' ') + ' vs ' + cur.cards.join(' '));
+      check(label + ': decision2 tray shows shared card 1 face up (exact) + card 2 face down', t.shared.join() === s.community[0] + ',back', t.shared.join() + ' vs ' + s.community.join());
+      check(label + ': decision2 tray on screen, no HUD overlap, cards do not overlap', !t.off && t.hits.length === 0 && t.cardOverlap === 0, JSON.stringify({ off: t.off, hits: t.hits, cardOverlap: t.cardOverlap, rect: t.rect }));
+    }
     // decision 2: left pull, center ride, right pull
     await tap('#pull'); await waitIdle(page, 'decision2');
     s = await state(page);
@@ -169,10 +226,21 @@ try {
     check(label + ': status lists all 3 hand results + net', /left Flush \+\$450/.test(status) && /center no win/.test(status) && /right Pair of 10s \+\$100/.test(status) && /net \+\$400/.test(status), status);
     if (label === 'phone') check('phone: showdown returns to the center overview seat', (await view(page)).seat === 'center');
     if (shotShow) await page.screenshot({ path: path.join(proofDir, shotShow) });
+    {
+      const t = await trayInfo(page);
+      check(label + ': card tray visible at showdown', t.vis);
+      check(label + ': showdown tray shows both shared cards exactly', t.shared.join() === s.community.join(), t.shared.join() + ' vs ' + s.community.join());
+      const okRows = t.rows.length === s.spots.length && s.spots.every((sp, i) => t.rows[i] && t.rows[i].spot === sp.spot && t.rows[i].cards.join() === sp.cards.join());
+      check(label + ': showdown tray lists every active hand with its exact 3 cards', okRows, JSON.stringify(t.rows.map((r) => r.spot + ':' + r.cards.join(' '))));
+      const badges = t.rows.map((r) => r.badge);
+      check(label + ': showdown tray result badges (Flush +$450 / No win / Pair of 10s +$100)', badges.length === 3 && /Flush \+\$450/.test(badges[0]) && badges[1] === 'No win' && /Pair of 10s \+\$100/.test(badges[2]), badges.join(' | '));
+      check(label + ': showdown tray on screen, no HUD overlap, cards do not overlap', !t.off && t.hits.length === 0 && t.cardOverlap === 0, JSON.stringify({ off: t.off, hits: t.hits, cardOverlap: t.cardOverlap, rect: t.rect }));
+    }
     check(label + ': next hand button shown', await page.isVisible('#next'));
     await tap('#next'); await waitIdle(page, 'betting');
     s = await state(page);
     check(label + ': next hand -> betting, still 3h, bankroll kept', s.phase === 'betting' && s.handCount === 3 && s.bankroll === 1400);
+    { const t = await trayInfo(page); check(label + ': card tray hidden again in betting after next hand', !t.vis, 'visible=' + t.vis); }
     // bankroll guard: 3h at $100 needs $900
     await tap('#chips [data-unit="100"]');
     s = await state(page);
