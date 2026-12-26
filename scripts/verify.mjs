@@ -28,6 +28,57 @@ async function boot(page) {
   await page.waitForTimeout(600);
 }
 
+
+// ---------- phone / desktop seat, look, zoom, stand + walk controls ----------
+const view = (page) => page.evaluate(() => window.__LIR__.view());
+const dist3 = (a, b) => Math.hypot(a.x - b.x, a.y - b.y, a.z - b.z);
+async function settle(page) {
+  await page.waitForFunction(() => window.__LIR__?.view().moving === false, null, { timeout: 10000 });
+  await page.waitForTimeout(450); // let look damping finish
+}
+async function touchDrag(ctx, page, x0, y0, x1, y1, steps = 10) {
+  const cdp = await ctx.newCDPSession(page);
+  const send = (type, pts) => cdp.send('Input.dispatchTouchEvent', { type, touchPoints: pts.map(([x, y, id]) => ({ x, y, id })) });
+  await send('touchStart', [[x0, y0, 1]]);
+  for (let i = 1; i <= steps; i++) { await send('touchMove', [[x0 + (x1 - x0) * i / steps, y0 + (y1 - y0) * i / steps, 1]]); await page.waitForTimeout(16); }
+  await send('touchEnd', []);
+  await cdp.detach();
+}
+async function touchPinch(ctx, page, cx, cy, d0, d1, steps = 8) {
+  const cdp = await ctx.newCDPSession(page);
+  const send = (type, pts) => cdp.send('Input.dispatchTouchEvent', { type, touchPoints: pts.map(([x, y, id]) => ({ x, y, id })) });
+  await send('touchStart', [[cx - d0 / 2, cy, 1]]);
+  await send('touchStart', [[cx - d0 / 2, cy, 1], [cx + d0 / 2, cy, 2]]);
+  for (let i = 1; i <= steps; i++) { const d = d0 + (d1 - d0) * i / steps; await send('touchMove', [[cx - d / 2, cy, 1], [cx + d / 2, cy, 2]]); await page.waitForTimeout(16); }
+  await send('touchEnd', [[cx + d1 / 2, cy, 2]]);
+  await send('touchEnd', []);
+  await cdp.detach();
+}
+async function stickDrag(ctx, page, dx, dy, holdMs) {
+  const box = await page.locator('#stick').boundingBox();
+  const cx = box.x + box.width / 2, cy = box.y + box.height / 2;
+  const cdp = await ctx.newCDPSession(page);
+  const send = (type, pts) => cdp.send('Input.dispatchTouchEvent', { type, touchPoints: pts.map(([x, y, id]) => ({ x, y, id })) });
+  await send('touchStart', [[cx, cy, 7]]);
+  await send('touchMove', [[cx + dx, cy + dy, 7]]);
+  await page.waitForTimeout(holdMs);
+  await send('touchEnd', []);
+  await cdp.detach();
+}
+function hudLayout(page) {
+  return page.evaluate(() => {
+    const els = [...document.querySelectorAll('#top button, #top .stat, #bottom button, #viewbar button, #stick')].filter((e) => e.getBoundingClientRect().width > 0 && !e.hidden);
+    const rects = els.map((e) => ({ id: e.id || e.dataset.seat || e.textContent.trim(), r: e.getBoundingClientRect() }));
+    const off = rects.filter(({ r }) => r.left < -0.5 || r.right > innerWidth + 0.5 || r.bottom > innerHeight + 0.5 || r.top < -0.5).map((x) => x.id);
+    const overlaps = [];
+    for (let i = 0; i < rects.length; i++) for (let j = i + 1; j < rects.length; j++) {
+      const a = rects[i].r, b = rects[j].r;
+      if (a.left < b.right - 1 && b.left < a.right - 1 && a.top < b.bottom - 1 && b.top < a.bottom - 1) overlaps.push(rects[i].id + '/' + rects[j].id);
+    }
+    return { off, overlaps, scrollW: document.documentElement.scrollWidth, iw: innerWidth };
+  });
+}
+
 // HTTP checks on the page and models
 for (const rel of ['', 'models/poker-table.glb', 'models/casino-props.glb']) {
   const u = new URL(rel, url).href;
@@ -118,6 +169,73 @@ try {
   check('paytable opens', await page.isVisible('#paytable'));
   await page.click('#paytable-close');
 
+
+  // desktop seat / look / zoom / stand + walk controls
+  await boot(page);
+  let vw = await view(page);
+  check('desktop: starts seated at center, walk thumbstick hidden', vw.mode === 'sit' && vw.seat === 'center' && !vw.stickVisible && await page.isVisible('#stand'), JSON.stringify(vw));
+  const dCenter = { ...vw };
+  await page.click('#viewbar [data-seat="left"]');
+  const midMove = await view(page);
+  await settle(page);
+  const dLeft = await view(page);
+  await page.click('#viewbar [data-seat="right"]'); await settle(page);
+  const dRight = await view(page);
+  check('desktop: Left / Right seats move the camera to distinct seated positions', dLeft.seat === 'left' && dRight.seat === 'right' && dLeft.x < -0.3 && dRight.x > 0.3 && dist3(dLeft, dRight) > 0.8 && dist3(dLeft, dCenter) > 0.4, 'left x=' + dLeft.x.toFixed(2) + ', right x=' + dRight.x.toFixed(2));
+  check('desktop: seat switch glides (transition in progress right after the click)', midMove.moving === true || dist3(midMove, dLeft) > 0.05, 'moving=' + midMove.moving);
+  await page.click('#viewbar [data-seat="center"]'); await settle(page);
+  vw = await view(page);
+  check('desktop: Center seat returns to the middle', vw.seat === 'center' && Math.abs(vw.x) < 0.01 && dist3(vw, dCenter) < 0.01);
+
+  // mouse drag looks around without pressing the 3D DEAL button underneath
+  await page.evaluate(() => window.__LIR__.reset());
+  const dDeal = (await page.evaluate(() => window.__LIR__.buttons())).find((b) => b.action === 'deal');
+  const yawBefore = (await view(page)).yaw;
+  await page.mouse.move(dDeal.x, dDeal.y); await page.mouse.down();
+  await page.mouse.move(dDeal.x + 140, dDeal.y - 30, { steps: 12 }); await page.mouse.up();
+  await settle(page);
+  s = await state(page); vw = await view(page);
+  check('desktop: mouse drag starting on the 3D DEAL button looks around without dealing', s.phase === 'betting' && Math.abs(vw.yaw - yawBefore) > 0.2, 'phase=' + s.phase + ', yaw ' + yawBefore.toFixed(2) + ' -> ' + vw.yaw.toFixed(2));
+  const zBefore = await view(page);
+  await page.mouse.move(640, 300);
+  for (let i = 0; i < 4; i++) await page.mouse.wheel(0, -120);
+  await settle(page);
+  const zIn = await view(page);
+  for (let i = 0; i < 10; i++) await page.mouse.wheel(0, 120);
+  await settle(page);
+  const zOut = await view(page);
+  check('desktop: mouse wheel zooms in closer to the cards and back out', dist3(zIn, { x: 0, y: 0.8, z: 0.04 }) < dist3(zBefore, { x: 0, y: 0.8, z: 0.04 }) - 0.1 && zOut.z > zIn.z + 0.2 && zIn.y >= 1.0, 'z ' + zBefore.z.toFixed(2) + ' -> ' + zIn.z.toFixed(2) + ' -> ' + zOut.z.toFixed(2));
+  await page.click('#viewbar [data-seat="center"]'); await settle(page);
+
+  await page.click('#stand'); await settle(page);
+  vw = await view(page);
+  check('desktop: Stand / Walk switches to standing mode and shows the thumbstick + Sit', vw.mode === 'walk' && vw.y > 1.6 && vw.stickVisible && await page.isVisible('#sit') && !(await page.isVisible('#stand')), JSON.stringify({ mode: vw.mode, y: vw.y, z: vw.z }));
+  const w0 = await view(page);
+  await page.keyboard.down('w'); await page.waitForTimeout(700); await page.keyboard.up('w'); await page.waitForTimeout(100);
+  const w1 = await view(page);
+  await page.keyboard.down('d'); await page.waitForTimeout(500); await page.keyboard.up('d'); await page.waitForTimeout(100);
+  const w2 = await view(page);
+  check('desktop: WASD walks (W moves forward, D strafes right)', w1.z < w0.z - 0.4 && w2.x > w1.x + 0.3, 'z ' + w0.z.toFixed(2) + ' -> ' + w1.z.toFixed(2) + ', x ' + w1.x.toFixed(2) + ' -> ' + w2.x.toFixed(2));
+  await page.click('#sit'); await settle(page);
+  await page.click('#stand'); await settle(page); // restart standing straight behind the table, facing it
+  await page.keyboard.down('ArrowUp'); await page.waitForTimeout(5000); await page.keyboard.up('ArrowUp'); await page.waitForTimeout(100);
+  const w3 = await view(page);
+  check('desktop: walking straight into the table stops at the table keep-out (no walking through the felt)', w3.z > 0.8 && w3.z < 1.0 && Math.abs(w3.x) < 0.01, 'x=' + w3.x.toFixed(2) + ', z=' + w3.z.toFixed(2));
+  // walk around to the dealer side
+  await page.keyboard.down('a'); await page.waitForTimeout(1300); await page.keyboard.up('a');
+  await page.keyboard.down('w'); await page.waitForTimeout(1500); await page.keyboard.up('w');
+  await page.keyboard.down('d'); await page.waitForTimeout(1300); await page.keyboard.up('d'); await page.waitForTimeout(100);
+  const w4 = await view(page);
+  check('desktop: can walk around the table to the dealer side', w4.z < -0.8 && Math.hypot(w4.x, w4.z) > 1.0, 'x=' + w4.x.toFixed(2) + ', z=' + w4.z.toFixed(2));
+  await page.click('#sit');
+  const sitMid = await view(page);
+  await settle(page);
+  vw = await view(page);
+  check('desktop: Sit glides back to the seated center view', vw.mode === 'sit' && vw.seat === 'center' && dist3(vw, dCenter) < 0.01 && !vw.stickVisible && sitMid.moving === true, 'moving during glide=' + sitMid.moving);
+  const dl = await hudLayout(page);
+  check('desktop: no HUD controls overlap or off-screen', dl.overlaps.length === 0 && dl.off.length === 0, JSON.stringify(dl));
+  await page.screenshot({ path: path.join(proofDir, 'desktop-seated.png') });
+
   // reload keeps saved bankroll
   await page.evaluate(() => localStorage.setItem('lir-bankroll-v1', '1234'));
   await page.reload();
@@ -154,6 +272,97 @@ try {
   check('phone: no HUD controls off-screen', layout.off.length === 0 && layout.scrollW <= layout.iw, JSON.stringify(layout));
   check('phone: no overlapping HUD controls', layout.overlaps.length === 0, layout.overlaps.join(', '));
   await mp.screenshot({ path: path.join(proofDir, 'phone.png') });
+
+  // phone seat / look / zoom / stand + walk controls (touch)
+  await boot(mp);
+  await mp.evaluate(() => window.__LIR__.rig(['2D', '5D', '9D', 'JD', 'KD']));
+  await mp.tap('#deal');
+  await waitIdle(mp, 'decision1');
+  await mp.waitForTimeout(500);
+  let pv = await view(mp);
+  const pCenter = { ...pv };
+  check('phone: starts seated at center with seat pills + stand / walk visible', pv.mode === 'sit' && pv.seat === 'center' && await mp.isVisible('#stand') && await mp.isVisible('#viewbar [data-seat="left"]'), JSON.stringify({ mode: pv.mode, seat: pv.seat }));
+  check('phone: canvas has touch-action: none', (await mp.evaluate(() => getComputedStyle(document.getElementById('scene')).touchAction)) === 'none');
+  await mp.screenshot({ path: path.join(proofDir, 'phone-seated.png') });
+  const pl = await hudLayout(mp);
+  check('phone: seated HUD (incl. seat pills) has no overlaps or off-screen controls', pl.overlaps.length === 0 && pl.off.length === 0, JSON.stringify(pl));
+
+  await mp.tap('#viewbar [data-seat="left"]'); await settle(mp);
+  const pLeft = await view(mp);
+  await mp.screenshot({ path: path.join(proofDir, 'phone-seat-left.png') });
+  await mp.tap('#viewbar [data-seat="right"]'); await settle(mp);
+  const pRight = await view(mp);
+  check('phone: Left / Right seat pills move the camera to distinct seated positions', pLeft.seat === 'left' && pRight.seat === 'right' && pLeft.x < -0.3 && pRight.x > 0.3 && dist3(pLeft, pRight) > 0.8 && dist3(pLeft, pCenter) > 0.4, 'left x=' + pLeft.x.toFixed(2) + ', right x=' + pRight.x.toFixed(2));
+  await mp.tap('#viewbar [data-seat="center"]'); await settle(mp);
+  pv = await view(mp);
+  check('phone: Center seat pill returns to the middle', pv.seat === 'center' && dist3(pv, pCenter) < 0.01);
+
+  // one-finger drag that starts on the 3D LET IT RIDE button: looks around, does not decide
+  // start the drag on a visible 3D button if there is one on screen, otherwise on the felt
+  const onScreen = (await mp.evaluate(() => window.__LIR__.buttons())).filter((b) => b.enabled && b.x > 20 && b.x < 370 && b.y > 150 && b.y < 600);
+  const dragFrom = onScreen[0] ? { x: onScreen[0].x, y: onScreen[0].y } : { x: 200, y: 440 };
+  const pYaw0 = (await view(mp)).yaw;
+  await touchDrag(mctx, mp, dragFrom.x, dragFrom.y, dragFrom.x - 90, dragFrom.y - 40);
+  await settle(mp);
+  s = await state(mp); pv = await view(mp);
+  check('phone: one-finger touch drag on the canvas orbits the view without deciding', s.phase === 'decision1' && Math.abs(pv.yaw - pYaw0) > 0.15, 'phase=' + s.phase + ', yaw ' + pYaw0.toFixed(2) + ' -> ' + pv.yaw.toFixed(2));
+  // drag back
+  await touchDrag(mctx, mp, 150, 400, 240, 440);
+  await settle(mp);
+  // pinch out = zoom in closer to the cards
+  const pz0 = await view(mp);
+  await touchPinch(mctx, mp, 195, 430, 70, 190);
+  await settle(mp);
+  const pz1 = await view(mp);
+  s = await state(mp);
+  check('phone: 2-finger pinch zooms in closer to the cards without deciding', pz1.zoom < pz0.zoom - 0.1 && pz1.z < pz0.z - 0.05 && pz1.y >= 1.0 && s.phase === 'decision1', 'zoom ' + pz0.zoom.toFixed(2) + ' -> ' + pz1.zoom.toFixed(2) + ', z ' + pz0.z.toFixed(2) + ' -> ' + pz1.z.toFixed(2));
+  await touchPinch(mctx, mp, 195, 430, 190, 60);
+  await settle(mp);
+  await mp.tap('#viewbar [data-seat="center"]'); await settle(mp);
+
+  // a real tap on a 3D button still works (desktop-sized 3D buttons; on portrait phones they sit off-screen and the HUD is used)
+  await mp.tap('#ride');
+  await waitIdle(mp, 'decision2');
+  s = await state(mp);
+  check('phone: HUD let it ride still works after dragging / pinching', s.phase === 'decision2', 'phase=' + s.phase);
+
+  await mp.tap('#stand'); await settle(mp);
+  pv = await view(mp);
+  check('phone: Stand / Walk switches to standing mode, shows thumbstick + Sit', pv.mode === 'walk' && pv.y > 1.6 && pv.stickVisible && await mp.isVisible('#sit'), JSON.stringify({ mode: pv.mode, y: pv.y, z: pv.z }));
+  await mp.screenshot({ path: path.join(proofDir, 'phone-walk.png') });
+  const wl = await hudLayout(mp);
+  check('phone: walk HUD + thumbstick have no overlaps or off-screen controls', wl.overlaps.length === 0 && wl.off.length === 0, JSON.stringify(wl));
+  const pw0 = await view(mp);
+  await stickDrag(mctx, mp, 0, -36, 900);
+  await mp.waitForTimeout(100);
+  const pw1 = await view(mp);
+  check('phone: thumbstick moves the camera (push up = walk forward)', pw1.z < pw0.z - 0.4, 'z ' + pw0.z.toFixed(2) + ' -> ' + pw1.z.toFixed(2));
+  const pw1b = await view(mp);
+  await mp.waitForTimeout(400);
+  check('phone: releasing the thumbstick stops walking', dist3(pw1b, await view(mp)) < 0.01);
+  await stickDrag(mctx, mp, 0, -36, 5000);
+  const pw2 = await view(mp);
+  check('phone: walking into the table stops at the table keep-out', pw2.z > 0.8 && pw2.z < 1.0, 'z=' + pw2.z.toFixed(2));
+  await stickDrag(mctx, mp, -36, 0, 1400);
+  await stickDrag(mctx, mp, 0, -36, 1600);
+  await stickDrag(mctx, mp, 36, 0, 1400);
+  const pw3 = await view(mp);
+  check('phone: thumbstick can walk around the table to the dealer side', pw3.z < -0.8, 'x=' + pw3.x.toFixed(2) + ', z=' + pw3.z.toFixed(2));
+  await mp.screenshot({ path: path.join(proofDir, 'phone-walk-dealer-side.png') });
+  await mp.tap('#viewbar [data-seat="right"]'); await settle(mp);
+  pv = await view(mp);
+  check('phone: tapping a seat pill while walking sits down at that seat', pv.mode === 'sit' && pv.seat === 'right' && !pv.stickVisible && dist3(pv, pRight) < 0.01);
+  await mp.tap('#stand'); await settle(mp);
+  await mp.tap('#sit');
+  const psMid = await view(mp);
+  await settle(mp);
+  pv = await view(mp);
+  check('phone: Sit glides smoothly back to the seated table view', pv.mode === 'sit' && pv.seat === 'right' && dist3(pv, pRight) < 0.01 && !pv.stickVisible && psMid.moving === true, 'moving during glide=' + psMid.moving);
+  await mp.tap('#viewbar [data-seat="center"]'); await settle(mp);
+  s = await state(mp);
+  check('phone: game state untouched by moving around (still decision2)', s.phase === 'decision2', 'phase=' + s.phase);
+  check('phone: draw calls <= 150 while seated', s.drawCalls <= 150, 'drawCalls=' + s.drawCalls);
+
   check('phone: 0 console errors, page errors, failed requests', merrors.length === 0, merrors.join(' | '));
   await mctx.close();
 
@@ -177,6 +386,24 @@ try {
   const opt = req?.init?.optionalFeatures ?? [];
   check('enter VR requests immersive-vr with local-floor, bounded-floor, hand-tracking', Boolean(req && req.mode === 'immersive-vr' && opt.includes('local-floor') && opt.includes('bounded-floor') && opt.includes('hand-tracking')), JSON.stringify(req));
   await xctx.close();
+
+
+  // seat / walk HUD is hidden while presenting in WebXR (body.xr is added on sessionstart)
+  const fctx = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
+  const fp = await fctx.newPage();
+  await boot(fp);
+  await fp.tap('#stand'); await settle(fp);
+  const xrCss = await fp.evaluate(() => {
+    const before = { bar: getComputedStyle(document.getElementById('viewbar')).display, stick: getComputedStyle(document.getElementById('stick')).display };
+    document.body.classList.add('xr');
+    const during = { bar: getComputedStyle(document.getElementById('viewbar')).display, stick: getComputedStyle(document.getElementById('stick')).display };
+    document.body.classList.remove('xr');
+    return { before, during };
+  });
+  const src = await (await fetch(new URL((await (await fetch(url)).text()).match(/src="([^"]+\.js)"/)[1], url))).text();
+  check('WebXR: seat/walk bar + thumbstick visible outside XR, hidden by body.xr while presenting', xrCss.before.bar !== 'none' && xrCss.before.stick !== 'none' && xrCss.during.bar === 'none' && xrCss.during.stick === 'none', JSON.stringify(xrCss));
+  check('WebXR: sessionstart adds body.xr and sessionend restores the non-XR view', /sessionstart['"],\s*\(\)\s*=>\s*\{[^}]*classList\.add\(['"]xr['"]\)/.test(src) && /sessionend['"],\s*\(\)\s*=>\s*\{[^}]*classList\.remove\(['"]xr['"]\)/.test(src));
+  await fctx.close();
 } finally {
   await browser.close();
 }

@@ -43,20 +43,185 @@ const camera = new THREE.PerspectiveCamera(50, innerWidth / innerHeight, 0.05, 4
 const rig = new THREE.Group(); // desktop/phone look rig; in VR the headset drives the camera
 rig.add(camera);
 scene.add(rig);
-let yaw = 0, pitch = -0.42;
-function placeCamera() {
-  const portrait = innerHeight > innerWidth;
-  rig.position.set(0, portrait ? 1.5 : 1.42, portrait ? 1.42 : 1.12);
-  const target = new THREE.Vector3(0, portrait ? 0.8 : 0.86, portrait ? -0.02 : -0.04);
-  pitch = Math.atan2(target.y - rig.position.y, rig.position.z - target.z);
-  camera.fov = portrait ? 64 : 46;
-  camera.aspect = innerWidth / innerHeight;
-  camera.updateProjectionMatrix();
-  applyLook();
+
+// ---------- phone / desktop camera: seats, look, zoom, stand + walk (never used while presenting in WebXR) ----------
+type SeatId = 'left' | 'center' | 'right';
+type ViewMode = 'sit' | 'walk';
+const FOCUS = new THREE.Vector3(0, 0.8, 0.04);      // point on the felt the seated views look at
+const TABLE_LOOK = new THREE.Vector3(0, 0.85, 0.0); // what the standing view looks at
+const STAND_Y = 1.68;
+const STAND_POS = new THREE.Vector3(0, STAND_Y, 2.35); // standing behind the player side
+const ROOM_LIMIT = 4.4;                              // walls are at +/-5
+const ZOOM_MIN = -0.42, ZOOM_MAX = 1.1;              // seated dolly, metres (+ = further back)
+const WALK_SPEED = 1.7;                              // m/s
+const MOVE_MS = 450;
+
+let viewMode: ViewMode = 'sit';
+let seat: SeatId = 'center';
+let yaw = 0, pitch = -0.42;          // rendered look
+let yawT = 0, pitchT = -0.42;       // look target (damped toward)
+let zoom = 0, zoomT = 0;            // seated dolly
+let fov = 46, fovT = 46;            // walk zoom uses fov
+const walkPos = STAND_POS.clone();
+const curPos = new THREE.Vector3();  // rendered camera position
+
+interface CamTween { t0: number; fromPos: THREE.Vector3; toPos: THREE.Vector3; fromYaw: number; toYaw: number; fromPitch: number; toPitch: number }
+let camTween: CamTween | null = null;
+
+const isPortrait = () => innerHeight > innerWidth;
+const baseFov = () => (isPortrait() ? 64 : 46);
+const clamp = THREE.MathUtils.clamp;
+const wrapPi = (a: number) => Math.atan2(Math.sin(a), Math.cos(a));
+const easeInOut = (k: number) => (k < 0.5 ? 4 * k * k * k : 1 - Math.pow(-2 * k + 2, 3) / 2);
+
+function lookAngles(pos: THREE.Vector3, target: THREE.Vector3) {
+  const dx = target.x - pos.x, dy = target.y - pos.y, dz = target.z - pos.z;
+  return { yaw: Math.atan2(-dx, -dz), pitch: Math.atan2(dy, Math.hypot(dx, dz)) };
 }
-function applyLook() {
+
+// 3 seated viewpoints along the straight player edge (+z), each looking at the cards
+function seatBase(id: SeatId) {
+  const p = isPortrait();
+  const x = id === 'left' ? -0.7 : id === 'right' ? 0.7 : 0;
+  return new THREE.Vector3(x, p ? 1.5 : 1.5, p ? 1.5 : 1.5);
+}
+function seatedPos(id: SeatId, z: number) {
+  const base = seatBase(id);
+  const dir = base.clone().sub(FOCUS);
+  const dist = dir.length();
+  const d = clamp(dist + z, dist + ZOOM_MIN, dist + ZOOM_MAX);
+  const pos = FOCUS.clone().add(dir.multiplyScalar(d / dist));
+  pos.y = Math.max(pos.y, 1.08);
+  if (pos.z < 0.8) pos.z = 0.8; // never slide into the table
+  return pos;
+}
+function seatAngles(id: SeatId) {
+  const pos = seatedPos(id, 0);
+  const a = lookAngles(pos, FOCUS);
+  // portrait: aim a touch lower so the cards + bet circles sit in the open band between the HUD bars
+  if (isPortrait()) a.pitch -= 0.005; // portrait: keep the board just under the seat pills
+  else a.pitch += 0.035; // desktop: drop the board below the top HUD so its title is fully visible
+  return a;
+}
+
+function applyCamera() {
+  rig.position.copy(curPos);
   rig.rotation.set(0, yaw, 0);
   camera.rotation.set(pitch, 0, 0);
+  if (camera.fov !== fov) { camera.fov = fov; camera.updateProjectionMatrix(); }
+}
+
+// glide smoothly (ease-in-out, ~450 ms) to a pose
+function glideTo(toPos: THREE.Vector3, toYaw: number, toPitch: number) {
+  camTween = { t0: performance.now(), fromPos: curPos.clone(), toPos: toPos.clone(), fromYaw: yaw, toYaw: yaw + wrapPi(toYaw - yaw), fromPitch: pitch, toPitch };
+  yawT = toYaw; pitchT = toPitch;
+}
+
+function updateViewHud() {
+  for (const b of document.querySelectorAll<HTMLButtonElement>('#viewbar [data-seat]')) {
+    const on = viewMode === 'sit' && b.dataset.seat === seat;
+    b.classList.toggle('sel', on);
+    b.setAttribute('aria-pressed', String(on));
+  }
+  $('stand').hidden = viewMode === 'walk';
+  $('sit').hidden = viewMode !== 'walk';
+  $('stick').hidden = viewMode !== 'walk' || renderer.xr.isPresenting;
+  document.body.classList.toggle('walk', viewMode === 'walk');
+}
+
+function sitAt(id: SeatId, instant = false) {
+  viewMode = 'sit';
+  seat = id;
+  zoom = zoomT = 0;
+  fov = fovT = baseFov();
+  const a = seatAngles(id);
+  const pos = seatedPos(id, 0);
+  if (instant) { camTween = null; curPos.copy(pos); yaw = yawT = a.yaw; pitch = pitchT = a.pitch; applyCamera(); }
+  else glideTo(pos, a.yaw, a.pitch);
+  updateViewHud();
+}
+
+function standUp() {
+  if (viewMode === 'walk') return;
+  viewMode = 'walk';
+  zoom = zoomT = 0;
+  fov = fovT = baseFov();
+  walkPos.copy(STAND_POS);
+  const a = lookAngles(STAND_POS, TABLE_LOOK);
+  glideTo(STAND_POS, a.yaw, a.pitch);
+  updateViewHud();
+}
+
+// keep the walker inside the room and outside the table (half-moon footprint + margin)
+function constrainWalk(p: THREE.Vector3) {
+  p.x = clamp(p.x, -ROOM_LIMIT, ROOM_LIMIT);
+  p.z = clamp(p.z, -ROOM_LIMIT, ROOM_LIMIT);
+  const cz = -0.02, rx = 1.42, rz = 0.92;
+  const nx = p.x / rx, nz = (p.z - cz) / rz;
+  const d = Math.hypot(nx, nz);
+  if (d < 1) {
+    if (d < 1e-4) { p.z = cz + rz; return; }
+    p.x = (nx / d) * rx;
+    p.z = cz + (nz / d) * rz;
+  }
+}
+
+const keys = new Set<string>();
+const stick = { x: 0, y: 0 }; // x: right+, y: forward+
+function walkInput() {
+  let f = stick.y, s = stick.x;
+  if (keys.has('w') || keys.has('arrowup')) f += 1;
+  if (keys.has('s') || keys.has('arrowdown')) f -= 1;
+  if (keys.has('d') || keys.has('arrowright')) s += 1;
+  if (keys.has('a') || keys.has('arrowleft')) s -= 1;
+  const len = Math.hypot(f, s);
+  if (len > 1) { f /= len; s /= len; }
+  return { f, s };
+}
+
+function updateView(dt: number) {
+  if (renderer.xr.isPresenting) return;
+  const now = performance.now();
+  if (camTween) {
+    const k = Math.min(1, (now - camTween.t0) / MOVE_MS);
+    const e = easeInOut(k);
+    curPos.lerpVectors(camTween.fromPos, camTween.toPos, e);
+    yaw = camTween.fromYaw + (camTween.toYaw - camTween.fromYaw) * e;
+    pitch = camTween.fromPitch + (camTween.toPitch - camTween.fromPitch) * e;
+    if (k >= 1) { camTween = null; yaw = yawT; pitch = pitchT; }
+  } else {
+    const damp = 1 - Math.exp(-dt * 16);
+    yaw += wrapPi(yawT - yaw) * damp;
+    pitch += (pitchT - pitch) * damp;
+    if (viewMode === 'walk') {
+      const { f, s } = walkInput();
+      if (f || s) {
+        const sy = Math.sin(yaw), cy = Math.cos(yaw);
+        // forward = (-sin yaw, -cos yaw), right = (cos yaw, -sin yaw)
+        walkPos.x += (-sy * f + cy * s) * WALK_SPEED * dt;
+        walkPos.z += (-cy * f - sy * s) * WALK_SPEED * dt;
+        constrainWalk(walkPos);
+      }
+      walkPos.y = STAND_Y;
+      curPos.copy(walkPos);
+    } else {
+      zoom += (zoomT - zoom) * damp;
+      curPos.copy(seatedPos(seat, zoom));
+    }
+  }
+  fov += (fovT - fov) * (1 - Math.exp(-dt * 12));
+  if (Math.abs(fovT - fov) < 0.01) fov = fovT;
+  curPos.y = Math.max(curPos.y, 0.6); // never under the floor
+  applyCamera();
+}
+
+// resize / orientation change: keep the current seat or walking spot, just refit fov + framing
+function placeCamera() {
+  camera.aspect = innerWidth / innerHeight;
+  if (renderer.xr.isPresenting) { camera.updateProjectionMatrix(); return; }
+  fov = fovT = baseFov();
+  camera.updateProjectionMatrix();
+  if (viewMode === 'sit') sitAt(seat, true); else { camTween = null; curPos.copy(walkPos); applyCamera(); }
 }
 
 scene.add(new THREE.HemisphereLight(0xffe2c0, 0x1a1410, 0.55));
@@ -548,7 +713,9 @@ function refresh() {
   } else banner.hidden = true;
 }
 
-// ---------- pointer input (mouse / touch) ----------
+// ---------- pointer input (mouse / touch), phone + desktop ----------
+// 1-finger / left-drag = look around (damped), 2-finger pinch / wheel = zoom.
+// A press only counts as a tap on a 3D button if it moved < 10 px and never became a pinch.
 const ray = new THREE.Raycaster();
 const ndc = new THREE.Vector2();
 let hoverBtn: Btn3D | null = null;
@@ -560,33 +727,148 @@ function pickButton(clientX: number, clientY: number): Btn3D | null {
   const b = buttons.find((x) => x.mesh === hits[0].object) ?? null;
   return b && b.enabled ? b : null;
 }
-let down: { x: number; y: number; yaw: number; pitch: number; moved: boolean } | null = null;
+const TAP_SLOP = 10; // px
+const pointers = new Map<number, { x: number; y: number }>();
+let gesture: { x: number; y: number; yaw: number; pitch: number; moved: boolean; multi: boolean } | null = null;
+let pinch: { dist: number; zoom: number; fov: number } | null = null;
+
+function pinchDist() {
+  const [a, b] = [...pointers.values()];
+  return Math.hypot(a.x - b.x, a.y - b.y);
+}
+function beginLook(p: { x: number; y: number }) {
+  gesture = { x: p.x, y: p.y, yaw: yawT, pitch: pitchT, moved: gesture?.moved ?? false, multi: gesture?.multi ?? false };
+}
+function applyZoom(delta: number) {
+  if (viewMode === 'sit') zoomT = clamp(zoomT + delta, ZOOM_MIN, ZOOM_MAX);
+  else fovT = clamp(fovT + delta * 22, baseFov() * 0.62, baseFov() * 1.2);
+}
+
 canvas.addEventListener('pointerdown', (e) => {
   sfx.unlock();
-  down = { x: e.clientX, y: e.clientY, yaw, pitch, moved: false };
-  canvas.setPointerCapture(e.pointerId);
+  if (renderer.xr.isPresenting) return;
+  if (e.pointerType === 'mouse' && e.button !== 0) return;
+  pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+  try { canvas.setPointerCapture(e.pointerId); } catch { /* ignore */ }
+  if (pointers.size === 1) {
+    gesture = { x: e.clientX, y: e.clientY, yaw: yawT, pitch: pitchT, moved: false, multi: false };
+    pinch = null;
+  } else if (pointers.size === 2) {
+    if (gesture) gesture.multi = true;
+    pinch = { dist: pinchDist(), zoom: zoomT, fov: fovT };
+  }
 });
 canvas.addEventListener('pointermove', (e) => {
-  if (down && !renderer.xr.isPresenting) {
-    const dx = e.clientX - down.x, dy = e.clientY - down.y;
-    if (Math.hypot(dx, dy) > 6) down.moved = true;
-    if (down.moved) {
-      yaw = THREE.MathUtils.clamp(down.yaw + dx * 0.004, -1.2, 1.2);
-      pitch = THREE.MathUtils.clamp(down.pitch - dy * 0.003, -1.1, 0.3);
-      applyLook();
+  if (renderer.xr.isPresenting) return;
+  const p = pointers.get(e.pointerId);
+  if (!p) {
+    if (e.pointerType === 'mouse') {
+      const b = pickButton(e.clientX, e.clientY);
+      if (b !== hoverBtn) { hoverBtn = b; canvas.style.cursor = b ? 'pointer' : 'grab'; refresh(); }
     }
-  } else if (!renderer.xr.isPresenting) {
-    const b = pickButton(e.clientX, e.clientY);
-    if (b !== hoverBtn) { hoverBtn = b; canvas.style.cursor = b ? 'pointer' : 'grab'; refresh(); }
+    return;
+  }
+  p.x = e.clientX; p.y = e.clientY;
+  if (pointers.size >= 2 && pinch) {
+    const d = pinchDist();
+    if (viewMode === 'sit') zoomT = clamp(pinch.zoom + (pinch.dist - d) * 0.004, ZOOM_MIN, ZOOM_MAX);
+    else fovT = clamp(pinch.fov * (pinch.dist / Math.max(1, d)), baseFov() * 0.62, baseFov() * 1.2);
+    return;
+  }
+  if (!gesture || pointers.size !== 1) return;
+  const dx = e.clientX - gesture.x, dy = e.clientY - gesture.y;
+  if (!gesture.moved && Math.hypot(dx, dy) > TAP_SLOP) gesture.moved = true;
+  if (gesture.moved && !gesture.multi && !camTween) {
+    const sens = 0.0042 * (fov / baseFov());
+    const yawLimit = viewMode === 'walk' ? Math.PI : 1.35;
+    let ny = gesture.yaw + dx * sens;
+    if (viewMode === 'sit') {
+      const base = seatAngles(seat).yaw;
+      ny = base + clamp(wrapPi(ny - base), -yawLimit, yawLimit);
+    }
+    yawT = ny;
+    const [lo, hi] = viewMode === 'walk' ? [-1.2, 0.55] : [-1.15, 0.2];
+    pitchT = clamp(gesture.pitch - dy * sens * 0.8, lo, hi);
   }
 });
-canvas.addEventListener('pointerup', (e) => {
-  if (down && !down.moved && !renderer.xr.isPresenting) {
-    const b = pickButton(e.clientX, e.clientY);
-    if (b) act(b.action);
+function endPointer(e: PointerEvent, cancelled: boolean) {
+  if (!pointers.has(e.pointerId)) return;
+  const wasSingle = pointers.size === 1;
+  pointers.delete(e.pointerId);
+  if (wasSingle) {
+    if (!cancelled && gesture && !gesture.moved && !gesture.multi && !renderer.xr.isPresenting) {
+      const b = pickButton(e.clientX, e.clientY);
+      if (b) act(b.action);
+    }
+    gesture = null;
+    pinch = null;
+  } else if (pointers.size === 1) {
+    // one finger lifted after a pinch: keep looking from the remaining finger, never a tap
+    pinch = null;
+    const rest = [...pointers.values()][0];
+    if (gesture) gesture.multi = true;
+    beginLook(rest);
+    if (gesture) gesture.multi = true;
   }
-  down = null;
+}
+canvas.addEventListener('pointerup', (e) => endPointer(e, false));
+canvas.addEventListener('pointercancel', (e) => endPointer(e, true));
+canvas.addEventListener('wheel', (e) => {
+  if (renderer.xr.isPresenting) return;
+  e.preventDefault();
+  applyZoom(Math.sign(e.deltaY) * Math.min(0.12, Math.abs(e.deltaY) * 0.0012));
+}, { passive: false });
+canvas.addEventListener('contextmenu', (e) => e.preventDefault());
+
+// ---------- seat / stand / walk HUD ----------
+for (const b of document.querySelectorAll<HTMLButtonElement>('#viewbar [data-seat]')) {
+  b.addEventListener('click', () => { sfx.unlock(); sitAt(b.dataset.seat as SeatId); });
+}
+$('stand').addEventListener('click', () => { sfx.unlock(); standUp(); });
+$('sit').addEventListener('click', () => { sfx.unlock(); sitAt(seat); });
+
+// on-screen thumbstick (touch or mouse)
+const stickEl = $('stick'), knobEl = $('knob');
+let stickId: number | null = null;
+function moveKnob(e: PointerEvent) {
+  const r = stickEl.getBoundingClientRect();
+  const max = r.width * 0.34;
+  let dx = e.clientX - (r.left + r.width / 2), dy = e.clientY - (r.top + r.height / 2);
+  const len = Math.hypot(dx, dy);
+  if (len > max) { dx = (dx / len) * max; dy = (dy / len) * max; }
+  knobEl.style.transform = 'translate(' + dx + 'px,' + dy + 'px)';
+  const mag = Math.min(1, len / max);
+  const dead = 0.12;
+  const scaled = mag < dead ? 0 : (mag - dead) / (1 - dead);
+  stick.x = len ? (dx / len) * scaled : 0;
+  stick.y = len ? -(dy / len) * scaled : 0;
+}
+function releaseStick() {
+  stickId = null;
+  stick.x = stick.y = 0;
+  knobEl.style.transform = '';
+}
+stickEl.addEventListener('pointerdown', (e) => {
+  e.preventDefault();
+  stickId = e.pointerId;
+  try { stickEl.setPointerCapture(e.pointerId); } catch { /* ignore */ }
+  moveKnob(e);
 });
+stickEl.addEventListener('pointermove', (e) => { if (e.pointerId === stickId) moveKnob(e); });
+stickEl.addEventListener('pointerup', (e) => { if (e.pointerId === stickId) releaseStick(); });
+stickEl.addEventListener('pointercancel', (e) => { if (e.pointerId === stickId) releaseStick(); });
+
+const MOVE_KEYS = ['w', 'a', 's', 'd', 'arrowup', 'arrowdown', 'arrowleft', 'arrowright'];
+addEventListener('keydown', (e) => {
+  if (viewMode !== 'walk' || renderer.xr.isPresenting) return;
+  const k = e.key.toLowerCase();
+  if (!MOVE_KEYS.includes(k)) return;
+  if ((e.target as HTMLElement)?.tagName === 'INPUT') return;
+  e.preventDefault();
+  keys.add(k);
+});
+addEventListener('keyup', (e) => keys.delete(e.key.toLowerCase()));
+addEventListener('blur', () => { keys.clear(); releaseStick(); });
 
 // ---------- HUD ----------
 $('deal').addEventListener('click', () => act('deal'));
@@ -692,6 +974,8 @@ function updateXrPointers() {
 
 renderer.xr.addEventListener('sessionstart', () => {
   document.body.classList.add('xr');
+  camTween = null; keys.clear(); releaseStick();
+  $('stick').hidden = true;
   rig.position.set(0, 0, 0.62); // seated player just behind the straight edge
   rig.rotation.set(0, 0, 0);
   camera.rotation.set(0, 0, 0);
@@ -699,6 +983,7 @@ renderer.xr.addEventListener('sessionstart', () => {
 renderer.xr.addEventListener('sessionend', () => {
   document.body.classList.remove('xr');
   placeCamera();
+  updateViewHud();
   refresh();
 });
 
@@ -730,6 +1015,7 @@ renderer.setAnimationLoop(() => {
     if (Math.abs(t - chipAnim[i]) < 0.002) chipAnim[i] = t;
   }
   updateChips();
+  updateView(dt);
   if (renderer.xr.isPresenting) updateXrPointers();
   renderer.render(scene, camera);
 });
@@ -748,6 +1034,8 @@ loadModels().then(() => {
       return { action: b.action, enabled: b.enabled, x: (v.x + 1) / 2 * innerWidth, y: (1 - v.y) / 2 * innerHeight };
     }),
     xrPresenting: () => renderer.xr.isPresenting,
+    view: () => ({ mode: viewMode, seat, moving: Boolean(camTween), x: curPos.x, y: curPos.y, z: curPos.z, yaw, pitch, zoom, fov,
+      stickVisible: !($('stick') as HTMLElement).hidden, viewbarVisible: getComputedStyle($('viewbar')).display !== 'none' }),
   };
 }).catch((e) => {
   console.error('failed to load models', e);

@@ -6,7 +6,12 @@ A standalone Let It Ride poker table for the Meta Quest browser (and phones/desk
 
 ## Controls
 - **Quest 2 (VR):** open the link in the Quest Browser, press **enter VR**. Point with controllers (trigger) or hands (pinch) at the 3D buttons: `$5 / $25 / $100` chip stack on the left, `SOUND` on the right, `DEAL`, `PULL BACK`, `LET IT RIDE`, `NEXT HAND` on the felt edge. The paytable + status board is across the table.
-- **Phone / desktop:** HUD buttons mirror the 3D buttons. Drag to look around the lounge. `paytable`, `sound on/off`, `reset $1,000`.
+- **Phone / desktop:** HUD buttons mirror the 3D buttons. `paytable`, `sound on/off`, `reset $1,000`.
+  - **Seats:** the `left` / `center` / `right` pills (top on phones, left side on desktop) glide you (~450 ms) to one of 3 seated spots along the player side of the table.
+  - **Look:** drag with one finger (or the left mouse button) to look around. The view is damped and clamped so the camera never goes under the floor or into the table. A press that moves less than ~10 px counts as a tap, so dragging never presses a 3D felt button by accident.
+  - **Zoom:** pinch with two fingers (or scroll the mouse wheel) to move closer to the cards or back out for a wider view of the table.
+  - **Stand / walk:** tap `stand / walk` to rise to standing height behind the table. Walk with the translucent thumbstick (bottom-left, above the chips) or `WASD / arrow keys`, and drag to look around, even from behind the dealer. You stay inside the room and can't walk through the table. Tap `sit` (or any seat pill) to glide back into your seat.
+  - These controls are for phone/desktop only. They are hidden and ignored while you're in VR.
 - You sit facing the table (straight edge toward you). Bankroll is saved in localStorage.
 
 ## Rules
@@ -37,3 +42,4 @@ A standalone Let It Ride poker table for the Meta Quest browser (and phones/desk
 ## What's next
 - Josh's Quest 2 headset check: comfort, readability, frame rate, hand tracking.
 - Optional: side bonus bet, hand history, seated height tweak.
+- Phone/desktop movement added: seats, look/zoom, stand + walk. Needs Josh's phone check.
