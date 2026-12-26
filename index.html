@@ -6,8 +6,8 @@
   <meta name="theme-color" content="#0d0b09" />
   <title>Let It Ride VR · Mesa Nights Lounge</title>
   <link rel="icon" href="data:," />
-  <script type="module" crossorigin src="/let-it-ride-vr/assets/index-DQIQ3cXo.js"></script>
-  <link rel="stylesheet" crossorigin href="/let-it-ride-vr/assets/index-BvWtFIgc.css">
+  <script type="module" crossorigin src="/let-it-ride-vr/assets/index-BLSvNK0W.js"></script>
+  <link rel="stylesheet" crossorigin href="/let-it-ride-vr/assets/index-B7AKWmbB.css">
 </head>
 <body>
   <canvas id="scene"></canvas>
@@ -19,6 +19,17 @@
     <button id="mute" class="icon" aria-label="mute sound">sound on</button>
     <button id="paytable-btn" class="icon">paytable</button>
   </div>
+
+  <div id="viewbar" class="hud" role="group" aria-label="seat and walk controls">
+    <span class="vlbl">seat</span>
+    <button data-seat="left" class="pill">left</button>
+    <button data-seat="center" class="pill sel" aria-pressed="true">center</button>
+    <button data-seat="right" class="pill">right</button>
+    <button id="stand" class="pill alt">stand / walk</button>
+    <button id="sit" class="pill alt" hidden>sit</button>
+  </div>
+
+  <div id="stick" aria-label="walk thumbstick" hidden><div id="knob"></div></div>
 
   <div id="bottom" class="hud">
     <div id="chips" class="row">
@@ -36,7 +47,7 @@
     </div>
     <div class="row vrow">
       <button id="vr-btn" class="vr">checking VR…</button>
-      <span id="hint" class="hint">drag to look around · play chips only, no real money</span>
+      <span id="hint" class="hint">drag to look · scroll to zoom · stand / walk to move · play chips only</span>
     </div>
   </div>
 
