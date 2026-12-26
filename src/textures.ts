@@ -199,7 +199,7 @@ export function feltTexture(circles: { x: number; z: number; label: string }[], 
     const [x, y] = feltToCanvas(b.x, b.z + 0.078);
     ctx.fillStyle = gold;
     ctx.font = 'bold 24px Arial, sans-serif';
-    ctx.fillText(labels[i], x, y);
+    ctx.fillText(labels[i % 3], x, y);
   });
   const t = tex(c);
   t.wrapS = t.wrapT = THREE.ClampToEdgeWrapping;

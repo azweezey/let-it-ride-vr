@@ -52,14 +52,14 @@ button.pill.alt { border-color: #9fe0ff; }
   background: rgba(226, 194, 122, 0.72); border: 2px solid #fff1c9; pointer-events: none; }
 @media (max-width: 600px) {
   #top { flex-wrap: wrap; }
-  #viewbar { top: 108px; left: 0; right: 0; width: auto; flex-direction: row; justify-content: center; }
+  #viewbar { top: 138px; left: 0; right: 0; width: auto; flex-direction: row; justify-content: center; }
   #viewbar .vlbl { display: none; }
   button.pill { min-height: 32px; padding: 3px 11px; font-size: 13px; }
   #stick { left: 12px; bottom: 206px; width: 104px; height: 104px; }
   .stat { min-width: 0; padding: 3px 8px; }
   .stat b { font-size: 18px; }
   .stat.grow { flex-basis: 100%; order: 5; }
-  .stat.grow b { font-size: 15px; }
+  .stat.grow b { font-size: 14px; line-height: 17px; white-space: normal; overflow: visible; text-overflow: clip; }
   button.icon { font-size: 13px; }
   #banner { top: 24%; font-size: 20px; padding: 10px 14px; }
   .hint { display: none; }
@@ -67,3 +67,8 @@ button.pill.alt { border-color: #9fe0ff; }
 }
 
 [hidden] { display: none !important; }
+
+#hands { gap: 6px; }
+#hands .hlbl { font-size: 11px; letter-spacing: 0.08em; text-transform: uppercase; color: #e2c27a; text-shadow: 0 1px 2px #000; }
+button.hpill { min-height: 34px; padding: 3px 14px; font-size: 14px; border-radius: 999px; border-width: 1.5px; background: rgba(14, 11, 9, 0.82); }
+button.hpill.sel { background: #e2c27a; color: #1a1206; border-color: #fff1c9; }

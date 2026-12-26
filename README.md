@@ -14,6 +14,17 @@ A standalone Let It Ride poker table for the Meta Quest browser (and phones/desk
   - These controls are for phone/desktop only. They are hidden and ignored while you're in VR.
 - You sit facing the table (straight edge toward you). Bankroll is saved in localStorage.
 
+## Playing 1, 2, or 3 hands at once
+- Default is **3 hands**. Pick `1h` / `2h` / `3h` in the HUD (or the `1H / 2H / 3H` buttons on the right side of the table in VR) while betting.
+  - `1h`: center spot only. `2h`: left + right spots. `3h`: left + center + right spots.
+- One shuffled 52-card deck per round. Each active spot gets 3 equal bets (circles `1`, `2`, `$`) at the chosen chip, and 3 face-up cards. The 2 community cards in the middle are shared by every hand.
+  - Example: 3 hands at $25 = $75 per hand = **$225** on the table.
+- If the bankroll is less than hands x 3 x chip, DEAL is disabled and the status says to lower the bet, pick fewer hands, or reset $1,000. The bankroll never goes negative.
+- Decisions go **left -> center -> right** for bet 1, then community card 1 flips, then left -> center -> right for bet 2, then community card 2 flips and every hand is scored on its own 3 cards + the 2 shared cards.
+  - The hand being decided gets a glowing gold frame, and the status bar + board say e.g. `hand 1/3 (left): pull back bet 1 or let it ride`.
+- Showdown: a result badge above each spot (e.g. `WIN · Flush 8:1 · +$450` or `NO WIN`), and all hands + the round net in the status bar and on the board.
+- Phone portrait: while seated, the camera glides to the seat of the hand being decided, and returns to the center overview at showdown. Tap a seat pill to look somewhere else. Desktop keeps the wide overview.
+
 ## Rules
 1. Pick a chip ($5 / $25 / $100) and press DEAL: three equal bets go into circles 1, 2 and $.
 2. You get 3 cards face up, 2 community cards face down. Pull back bet 1 or let it ride.
@@ -43,3 +54,4 @@ A standalone Let It Ride poker table for the Meta Quest browser (and phones/desk
 - Josh's Quest 2 headset check: comfort, readability, frame rate, hand tracking.
 - Optional: side bonus bet, hand history, seated height tweak.
 - Phone/desktop movement added: seats, look/zoom, stand + walk. Needs Josh's phone check.
+- 3-hand play added. Needs Josh's check on phone and Quest 2 (readability of 3 spots, VR buttons).

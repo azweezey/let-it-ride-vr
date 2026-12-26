@@ -116,119 +116,217 @@ export function money(n: number): string {
   return '$' + Math.round(n).toLocaleString('en-US');
 }
 
+
 export interface Showdown extends Payout { hand: HandResult; text: string }
+
+export type SpotId = 'left' | 'center' | 'right';
+export type HandCount = 1 | 2 | 3;
+export const SPOT_ORDER: SpotId[] = ['left', 'center', 'right'];
+// 1 hand = center only, 2 hands = left + right (symmetric), 3 hands = left + center + right
+export function spotsFor(n: HandCount): SpotId[] {
+  return n === 1 ? ['center'] : n === 2 ? ['left', 'right'] : ['left', 'center', 'right'];
+}
+
+export interface SpotState {
+  spot: SpotId;
+  cards: Card[];
+  bets: [boolean, boolean, boolean]; // circles 1, 2, $ still in play
+  result: Showdown | null;
+  pulled: number; // chips refunded by pull back during this round
+}
+
+const cardKey = (c: Card) => rankShort(c.rank) + c.suit;
 
 export class Game {
   bankroll = START_BANKROLL;
   unit = 25;
+  handCount: HandCount = 3; // default: play 3 hands at once
   phase: Phase = 'betting';
-  bets: [boolean, boolean, boolean] = [false, false, false]; // circles 1, 2, $ still in play
-  player: Card[] = [];
+  spots: SpotState[] = [];
+  activeIndex = 0; // index into spots of the hand currently deciding
   community: Card[] = [];
   revealed: [boolean, boolean] = [false, false];
-  result: Showdown | null = null;
   deck: Card[] = [];
-  rigged: Card[] | null = null; // test hook: next 5 cards [p1, p2, p3, c1, c2]
+  rigged: Card[] | null = null; // test hook: next cards in deal order [spot cards..., c1, c2]
   message = 'pick a chip and press deal';
+  roundStart = START_BANKROLL; // bankroll before the deal (for round net)
+  roundCost = 0;
+  roundReturned = 0;
 
-  get activeBets(): number { return this.bets.filter(Boolean).length; }
-  get activeStake(): number { return this.activeBets * this.unit; }
-  get canDeal(): boolean { return this.phase === 'betting' && this.bankroll >= 3 * this.unit; }
+  get activeSpots(): SpotId[] { return spotsFor(this.handCount); }
+  get dealCost(): number { return this.handCount * 3 * this.unit; }
+  get current(): SpotState | null {
+    if (this.phase !== 'decision1' && this.phase !== 'decision2') return null;
+    return this.spots[this.activeIndex] ?? null;
+  }
+  get activeStake(): number { return this.spots.reduce((n, s) => n + s.bets.filter(Boolean).length * this.unit, 0); }
+  get canDeal(): boolean { return this.phase === 'betting' && this.bankroll >= this.dealCost; }
   get needsRebuy(): boolean { return this.phase !== 'decision1' && this.phase !== 'decision2' && this.bankroll < MIN_WAGER; }
+  get roundNet(): number { return this.bankroll - this.roundStart; }
+
+  // ---- compatibility views (first/current hand) ----
+  get bets(): [boolean, boolean, boolean] { return (this.current ?? this.spots[0])?.bets ?? [false, false, false]; }
+  get player(): Card[] { return (this.current ?? this.spots[0])?.cards ?? []; }
+  get activeBets(): number { return this.bets.filter(Boolean).length; }
+  get result(): Showdown | null { return this.spots.length === 1 ? this.spots[0].result : null; }
 
   setUnit(u: number): boolean {
     if (this.phase !== 'betting' || !(UNITS as readonly number[]).includes(u)) return false;
     this.unit = u;
+    this.message = this.bettingMessage();
     return true;
+  }
+
+  setHandCount(n: number): boolean {
+    if (this.phase !== 'betting' || ![1, 2, 3].includes(n)) return false;
+    this.handCount = n as HandCount;
+    this.message = this.bettingMessage();
+    return true;
+  }
+
+  bettingMessage(): string {
+    if (this.needsRebuy) return 'out of chips: rebuy $1,000';
+    if (this.bankroll < this.dealCost) return 'not enough chips for ' + this.handCount + (this.handCount === 1 ? ' hand' : ' hands') + ' at ' + money(this.unit) + ': lower bet, fewer hands, or reset $1,000';
+    return 'pick a chip and press deal';
   }
 
   deal(): boolean {
     if (this.phase === 'showdown') this.nextHand();
-    if (!this.canDeal) return false;
-    this.bankroll -= 3 * this.unit;
-    this.bets = [true, true, true];
+    if (this.phase !== 'betting') return false;
+    if (this.bankroll < this.dealCost) { this.message = this.bettingMessage(); return false; }
+    this.roundStart = this.bankroll;
+    this.roundCost = this.dealCost;
+    this.roundReturned = 0;
+    this.bankroll -= this.dealCost;
     const deck = this.rigged ? this.riggedFrom(this.rigged) : shuffle(newDeck());
     this.rigged = null;
-    this.player = deck.slice(0, 3);
-    this.community = deck.slice(3, 5);
+    this.deck = deck;
+    const ids = this.activeSpots;
+    this.spots = ids.map((spot, i) => ({ spot, cards: deck.slice(i * 3, i * 3 + 3), bets: [true, true, true], result: null, pulled: 0 }));
+    this.community = deck.slice(ids.length * 3, ids.length * 3 + 2);
     this.revealed = [false, false];
-    this.result = null;
+    this.activeIndex = 0;
     this.phase = 'decision1';
-    this.message = 'pull back bet 1 or let it ride';
+    this.message = this.decisionMessage();
     return true;
   }
   private riggedFrom(first: Card[]): Card[] {
-    const key = (c: Card) => c.rank + c.suit;
-    const used = new Set(first.map(key));
-    return [...first, ...shuffle(newDeck().filter((c) => !used.has(key(c))))];
+    const used = new Set(first.map((c) => c.rank + c.suit));
+    return [...first, ...shuffle(newDeck().filter((c) => !used.has(c.rank + c.suit)))];
   }
 
-  pullBack(): boolean {
+  decisionMessage(): string {
+    const s = this.current;
+    if (!s) return this.message;
+    const n = this.spots.length;
+    const bet = this.phase === 'decision2' ? 'bet 2' : 'bet 1';
+    const who = n === 1 ? '' : 'hand ' + (this.activeIndex + 1) + '/' + n + ' (' + s.spot + '): ';
+    return who + 'pull back ' + bet + ' or let it ride';
+  }
+
+  pullBack(): boolean { return this.decide(true); }
+  letItRide(): boolean { return this.decide(false); }
+
+  // returns 'next' (moved to next hand), 'flip1', 'flip2' (community card to flip), or null if not deciding
+  decideKind: 'next' | 'flip1' | 'flip2' | null = null;
+  private decide(pull: boolean): boolean {
+    const s = this.current;
+    if (!s) { this.decideKind = null; return false; }
+    const idx = this.phase === 'decision1' ? 0 : 1;
+    if (pull) { s.bets[idx] = false; this.bankroll += this.unit; s.pulled += this.unit; }
+    if (this.activeIndex < this.spots.length - 1) {
+      this.activeIndex++;
+      this.decideKind = 'next';
+      this.message = this.decisionMessage();
+      return true;
+    }
+    this.activeIndex = 0;
     if (this.phase === 'decision1') {
-      this.bets[0] = false;
-      this.bankroll += this.unit;
-      this.afterDecision1();
-      return true;
-    }
-    if (this.phase === 'decision2') {
-      this.bets[1] = false;
-      this.bankroll += this.unit;
+      this.revealed[0] = true;
+      this.phase = 'decision2';
+      this.decideKind = 'flip1';
+      this.message = this.decisionMessage();
+    } else {
+      this.decideKind = 'flip2';
       this.showdown();
-      return true;
     }
-    return false;
-  }
-
-  letItRide(): boolean {
-    if (this.phase === 'decision1') { this.afterDecision1(); return true; }
-    if (this.phase === 'decision2') { this.showdown(); return true; }
-    return false;
-  }
-
-  private afterDecision1() {
-    this.revealed[0] = true;
-    this.phase = 'decision2';
-    this.message = 'pull back bet 2 or let it ride';
+    return true;
   }
 
   private showdown() {
     this.revealed[1] = true;
     this.phase = 'showdown';
-    const hand = evaluateHand([...this.player, ...this.community]);
-    const p = payoutFor(hand.odds, this.unit, this.activeBets);
-    this.bankroll += p.returned;
-    const tail = hand.odds > 0
-      ? hand.odds + ':1 · ' + p.activeBets + (p.activeBets === 1 ? ' bet' : ' bets') + ' active → +' + money(p.returned)
-      : 'no payout · ' + p.activeBets + (p.activeBets === 1 ? ' bet' : ' bets') + ' lost → −' + money(p.stake);
-    this.result = { ...p, hand, text: hand.name + ' · ' + tail };
-    this.message = this.result.text;
+    let returned = 0;
+    for (const s of this.spots) {
+      const hand = evaluateHand([...s.cards, ...this.community]);
+      const active = s.bets.filter(Boolean).length;
+      const p = payoutFor(hand.odds, this.unit, active);
+      const tail = hand.odds > 0
+          ? hand.odds + ':1 · ' + p.activeBets + (p.activeBets === 1 ? ' bet' : ' bets') + ' active → +' + money(p.returned)
+          : 'no payout · ' + p.activeBets + (p.activeBets === 1 ? ' bet' : ' bets') + ' lost → −' + money(p.stake);
+        // single hand keeps the classic breakdown text; multi-hand spots use the badge text
+        s.result = { ...p, hand, text: this.spots.length === 1 ? hand.name + ' · ' + tail : this.spotText(hand, p) };
+      returned += p.returned;
+    }
+    this.bankroll += returned;
+    this.roundReturned = returned;
+    this.message = this.showdownMessage();
+  }
+
+  private spotText(hand: HandResult, p: Payout): string {
+    if (hand.odds > 0) return 'WIN · ' + hand.name + ' ' + hand.odds + ':1 · +' + money(p.returned);
+    return 'NO WIN · ' + hand.name;
+  }
+
+  showdownMessage(): string {
+    if (this.spots.length === 1) {
+      const r = this.spots[0].result!;
+      const p = r;
+      const tail = r.hand.odds > 0
+        ? r.hand.odds + ':1 · ' + p.activeBets + (p.activeBets === 1 ? ' bet' : ' bets') + ' active → +' + money(p.returned)
+        : 'no payout · ' + p.activeBets + (p.activeBets === 1 ? ' bet' : ' bets') + ' lost → −' + money(p.stake);
+      return r.hand.name + ' · ' + tail;
+    }
+    const parts = this.spots.map((s) => s.spot + ' ' + (s.result!.hand.odds > 0 ? s.result!.hand.name + ' +' + money(s.result!.returned) : 'no win'));
+    const net = this.roundNet;
+    return parts.join(' · ') + ' · net ' + (net >= 0 ? '+' : '−') + money(Math.abs(net));
   }
 
   nextHand(): boolean {
     if (this.phase !== 'showdown') return false;
     this.phase = 'betting';
-    this.bets = [false, false, false];
-    this.player = [];
+    this.spots = [];
     this.community = [];
     this.revealed = [false, false];
-    this.result = null;
-    this.message = this.needsRebuy ? 'out of chips: rebuy $1,000' : 'pick a chip and press deal';
+    this.activeIndex = 0;
+    this.message = this.bettingMessage();
     return true;
   }
 
   rebuy(): void {
     this.bankroll = START_BANKROLL;
     if (this.phase === 'showdown') this.nextHand();
-    this.message = 'pick a chip and press deal';
+    this.message = this.bettingMessage();
   }
 
   snapshot() {
+    const cur = this.current ?? this.spots[0] ?? null;
+    const single = this.spots.length === 1 ? this.spots[0].result : null;
     return {
-      bankroll: this.bankroll, unit: this.unit, phase: this.phase, bets: [...this.bets],
-      activeBets: this.activeBets, player: this.player.map((c) => rankShort(c.rank) + c.suit),
-      community: this.community.map((c) => rankShort(c.rank) + c.suit), revealed: [...this.revealed],
-      result: this.result ? { name: this.result.hand.name, odds: this.result.hand.odds, returned: this.result.returned, text: this.result.text, winning: this.result.hand.winning } : null,
+      bankroll: this.bankroll, unit: this.unit, phase: this.phase, handCount: this.handCount,
+      bets: cur ? [...cur.bets] : [false, false, false],
+      activeBets: cur ? cur.bets.filter(Boolean).length : 0,
+      player: cur ? cur.cards.map(cardKey) : [],
+      community: this.community.map(cardKey), revealed: [...this.revealed],
+      result: single ? { name: single.hand.name, odds: single.hand.odds, returned: single.returned, text: single.text, winning: single.hand.winning } : null,
       message: this.message, needsRebuy: this.needsRebuy,
+      dealCost: this.dealCost, canDeal: this.canDeal, activeStake: this.activeStake,
+      activeIndex: this.activeIndex, currentSpot: this.current?.spot ?? null,
+      spots: this.spots.map((s) => ({
+        spot: s.spot, cards: s.cards.map(cardKey), bets: [...s.bets], activeBets: s.bets.filter(Boolean).length, pulled: s.pulled,
+        result: s.result ? { name: s.result.hand.name, odds: s.result.hand.odds, returned: s.result.returned, text: s.result.text, winning: s.result.hand.winning } : null,
+      })),
+      roundReturned: this.roundReturned, roundNet: this.phase === 'showdown' ? this.roundNet : 0, roundCost: this.roundCost,
     };
   }
 }

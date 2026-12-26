@@ -23,6 +23,27 @@ const PLAYER_SLOTS = [-0.125, 0, 0.125].map((x) => ({ x, z: 0.105 }));
 const COMM_SLOTS = [-0.064, 0.064].map((x) => ({ x, z: -0.04 }));
 const SHOE_POS = new THREE.Vector3(0.5, FELT_Y + 0.06, -0.1);
 
+// ---------- multi-hand spot layout ----------
+// 1 hand keeps the classic single-spot layout. 2 hands = left + right, 3 hands = left + center + right,
+// each spot a compact copy of the 3 cards + 3 bet circles, angled to follow the curved player edge.
+type SpotId = 'left' | 'center' | 'right';
+interface SpotLayout { spot: SpotId; x: number; z: number; rot: number; scale: number }
+function spotLayouts(n: number): SpotLayout[] {
+  if (n === 1) return [{ spot: 'center', x: 0, z: 0, rot: 0, scale: 1 }];
+  const side = (spot: SpotId, sgn: number): SpotLayout => ({ spot, x: sgn * 0.5, z: 0.035, rot: -sgn * 0.2, scale: 0.64 });
+  if (n === 2) return [side('left', -1), side('right', 1)];
+  return [side('left', -1), { spot: 'center', x: 0, z: -0.005, rot: 0, scale: 0.64 }, side('right', 1)];
+}
+// local spot coordinates (relative to the classic single layout) -> world
+function spotPoint(L: SpotLayout, lx: number, lz: number) {
+  const x = lx * L.scale, z = lz * L.scale;
+  const c = Math.cos(L.rot), s = Math.sin(L.rot);
+  return { x: L.x + x * c + z * s, z: L.z - x * s + z * c };
+}
+function layoutFor(spot: SpotId): SpotLayout {
+  return spotLayouts(game.handCount).find((l) => l.spot === spot) ?? spotLayouts(game.handCount)[0];
+}
+
 // ---------- renderer / scene ----------
 const canvas = $('scene') as HTMLCanvasElement;
 const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, powerPreference: 'high-performance' });
@@ -82,8 +103,12 @@ function lookAngles(pos: THREE.Vector3, target: THREE.Vector3) {
 // 3 seated viewpoints along the straight player edge (+z), each looking at the cards
 function seatBase(id: SeatId) {
   const p = isPortrait();
-  const x = id === 'left' ? -0.7 : id === 'right' ? 0.7 : 0;
-  return new THREE.Vector3(x, p ? 1.5 : 1.5, p ? 1.5 : 1.5);
+  const multi = game.handCount > 1;
+  const side = multi ? 0.42 : 0.7;
+  const x = id === 'left' ? -side : id === 'right' ? side : 0;
+  // portrait + multi-hand: center seat steps back so all 3 spots fit the narrow view
+  const back = p && multi && id === 'center' ? 0.8 : 0;
+  return new THREE.Vector3(x, (p ? 1.5 : 1.5) + back * 0.25, (p ? 1.5 : 1.5) + back);
 }
 function seatedPos(id: SeatId, z: number) {
   const base = seatBase(id);
@@ -95,9 +120,15 @@ function seatedPos(id: SeatId, z: number) {
   if (pos.z < 0.8) pos.z = 0.8; // never slide into the table
   return pos;
 }
+// where each seat looks: with 2/3 hands, left/right seats look at their own spot; center sees the whole table
+function seatTarget(id: SeatId) {
+  if (game.handCount === 1 || id === 'center') return FOCUS;
+  const L = spotLayouts(game.handCount).find((l) => l.spot === id);
+  return L ? new THREE.Vector3(L.x * 0.8, 0.8, 0.02) : FOCUS;
+}
 function seatAngles(id: SeatId) {
   const pos = seatedPos(id, 0);
-  const a = lookAngles(pos, FOCUS);
+  const a = lookAngles(pos, seatTarget(id));
   // portrait: aim a touch lower so the cards + bet circles sit in the open band between the HUD bars
   if (isPortrait()) a.pitch -= 0.005; // portrait: keep the board just under the seat pills
   else a.pitch += 0.035; // desktop: drop the board below the top HUD so its title is fully visible
@@ -215,6 +246,20 @@ function updateView(dt: number) {
   applyCamera();
 }
 
+
+// seated phone/desktop: glide to the seat of the hand being decided; showdown returns to the center overview
+function followDecision() {
+  if (renderer.xr.isPresenting || viewMode !== 'sit') return;
+  if (!isPortrait()) return; // desktop is wide enough to keep the overview; phone portrait follows the active hand
+  const deciding = game.phase === 'decision1' || game.phase === 'decision2';
+  if (deciding && game.current && !manualSeat) {
+    const target = game.current.spot as SeatId;
+    if (seat !== target || zoom !== 0) sitAt(target);
+  } else if (game.phase === 'showdown' && game.spots.length > 1 && seat !== 'center') {
+    sitAt('center');
+  }
+}
+
 // resize / orientation change: keep the current seat or walking spot, just refit fov + framing
 function placeCamera() {
   camera.aspect = innerWidth / innerHeight;
@@ -324,21 +369,32 @@ async function loadModels() {
   }
 }
 
-// felt markings overlay
+// felt markings overlay (redrawn when the hand count changes)
 const feltMarks = new THREE.Mesh(
   new THREE.PlaneGeometry(1.8, 0.92),
-  new THREE.MeshBasicMaterial({
-    map: feltTexture(CIRCLES, [
-      ...PLAYER_SLOTS.map((s) => ({ ...s, w: CARD_W + 0.012, h: CARD_H + 0.012 })),
-      ...COMM_SLOTS.map((s) => ({ ...s, w: CARD_W + 0.012, h: CARD_H + 0.012 })),
-    ]),
-    transparent: true, depthWrite: false, polygonOffset: true, polygonOffsetFactor: -2,
-  }),
+  new THREE.MeshBasicMaterial({ transparent: true, depthWrite: false, polygonOffset: true, polygonOffsetFactor: -2 }),
 );
 feltMarks.rotation.x = -Math.PI / 2;
 feltMarks.position.set(0, FELT_Y + 0.0012, 0);
 feltMarks.renderOrder = 1;
 scene.add(feltMarks);
+let feltCount = 0;
+function drawFeltMarks(n: number) {
+  if (feltCount === n) return;
+  feltCount = n;
+  const circles: { x: number; z: number; label: string }[] = [];
+  const slots: { x: number; z: number; w: number; h: number }[] = [];
+  for (const L of spotLayouts(n)) {
+    for (const c of CIRCLES) circles.push({ ...spotPoint(L, c.x, c.z), label: c.label });
+    for (const p of PLAYER_SLOTS) slots.push({ ...spotPoint(L, p.x, p.z), w: (CARD_W + 0.012) * L.scale, h: (CARD_H + 0.012) * L.scale });
+  }
+  const cs = n === 1 ? 1 : 0.8;
+  for (const p of COMM_SLOTS) slots.push({ x: p.x * cs, z: p.z, w: (CARD_W + 0.012) * cs, h: (CARD_H + 0.012) * cs });
+  const mat = feltMarks.material as THREE.MeshBasicMaterial;
+  mat.map?.dispose();
+  mat.map = feltTexture(circles, slots);
+  mat.needsUpdate = true;
+}
 
 // ---------- cards ----------
 const atlas = cardAtlas();
@@ -382,9 +438,10 @@ class CardView {
   setFaceUp(up: boolean) { this.faceUp = up; this.flip.rotation.z = up ? 0 : Math.PI; }
 }
 
-// ---------- chips (instanced) ----------
+
+// ---------- chips (instanced, shared by all spots) ----------
 const CHIP_COLORS: Record<number, number> = { 5: 0xc8202a, 25: 0x1f8f4e, 100: 0x1b1b20 };
-const MAX_CHIPS = 24;
+const MAX_CHIPS = 40;
 const chipMesh = new THREE.InstancedMesh(new THREE.CylinderGeometry(0.02, 0.02, 0.0034, 24), new THREE.MeshStandardMaterial({ roughness: 0.4 }), MAX_CHIPS);
 const chipStripe = new THREE.InstancedMesh(new THREE.CylinderGeometry(0.0205, 0.0205, 0.0012, 24), new THREE.MeshStandardMaterial({ color: 0xf3efe4, roughness: 0.5 }), MAX_CHIPS);
 chipMesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
@@ -392,8 +449,8 @@ chipStripe.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
 chipMesh.frustumCulled = false; chipStripe.frustumCulled = false;
 scene.add(chipMesh, chipStripe);
 const chipLabels: THREE.Sprite[] = [];
-function labelSprite(): THREE.Sprite {
-  const c = document.createElement('canvas'); c.width = 128; c.height = 64;
+function labelSprite(w = 128, h = 64): THREE.Sprite {
+  const c = document.createElement('canvas'); c.width = w; c.height = h;
   const s = new THREE.Sprite(new THREE.SpriteMaterial({ map: new THREE.CanvasTexture(c), transparent: true, depthTest: false }));
   s.scale.set(0.06, 0.03, 1);
   s.userData.canvas = c;
@@ -413,41 +470,121 @@ function setLabel(s: THREE.Sprite, text: string) {
   ctx.fillText(text, 64, 34);
   (s.material.map as THREE.Texture).needsUpdate = true;
 }
-for (let i = 0; i < 3; i++) chipLabels.push(labelSprite());
+const SPOTS: SpotId[] = ['left', 'center', 'right'];
+for (let i = 0; i < 9; i++) chipLabels.push(labelSprite());
 
-// chip animation state: per circle, 0 hidden, 1 shown; slide back toward player when pulled
-const chipAnim = [0, 0, 0];
-const chipTarget = [0, 0, 0];
+// chip animation state: per spot x circle, 0 hidden, 1 shown; slide back toward player when pulled
+const chipAnim: Record<string, number[]> = { left: [0, 0, 0], center: [0, 0, 0], right: [0, 0, 0] };
+const chipTarget: Record<string, number[]> = { left: [0, 0, 0], center: [0, 0, 0], right: [0, 0, 0] };
 
 function updateChips() {
   const m = new THREE.Matrix4();
+  const q = new THREE.Quaternion();
+  const sc = new THREE.Vector3();
+  const pos = new THREE.Vector3();
   const col = new THREE.Color();
   let n = 0;
   const perStack = game.unit === 5 ? 2 : game.unit === 25 ? 3 : 4;
-  for (let i = 0; i < 3; i++) {
-    const a = chipAnim[i];
-    const c = CIRCLES[i];
-    const lbl = chipLabels[i];
-    if (a <= 0.001) { lbl.visible = false; continue; }
-    // pulled-back stacks slide toward the player and shrink away
-    const pulled = game.phase !== 'betting' && !game.bets[i];
-    const z = c.z + (pulled ? (1 - a) * 0.25 : 0);
-    for (let k = 0; k < perStack; k++) {
-      const y = FELT_Y + 0.0018 + k * 0.0036;
-      m.makeTranslation(c.x, y, z);
-      chipMesh.setMatrixAt(n, m);
-      chipMesh.setColorAt(n, col.setHex(CHIP_COLORS[game.unit]));
-      m.makeTranslation(c.x, y + 0.0006, z);
-      chipStripe.setMatrixAt(n, m);
-      n++;
+  let li = 0;
+  for (const spot of SPOTS) {
+    const st = game.spots.find((s) => s.spot === spot);
+    const L = layoutFor(spot);
+    for (let i = 0; i < 3; i++) {
+      const lbl = chipLabels[li++];
+      const a = chipAnim[spot][i];
+      if (a <= 0.001 || !st) { lbl.visible = false; continue; }
+      const pulled = game.phase !== 'betting' && !st.bets[i];
+      const c = CIRCLES[i];
+      const p = spotPoint(L, c.x, c.z + (pulled ? (1 - a) * 0.25 : 0));
+      q.setFromAxisAngle(new THREE.Vector3(0, 1, 0), L.rot);
+      sc.setScalar(L.scale);
+      for (let k = 0; k < perStack; k++) {
+        const y = FELT_Y + 0.0018 + k * 0.0036 * L.scale;
+        m.compose(pos.set(p.x, y, p.z), q, sc);
+        chipMesh.setMatrixAt(n, m);
+        chipMesh.setColorAt(n, col.setHex(CHIP_COLORS[game.unit]));
+        m.compose(pos.set(p.x, y + 0.0006, p.z), q, sc);
+        chipStripe.setMatrixAt(n, m);
+        n++;
+      }
+      lbl.visible = true;
+      lbl.scale.set(0.06 * L.scale, 0.03 * L.scale, 1);
+      lbl.position.set(p.x, FELT_Y + (0.035 + perStack * 0.0036) * L.scale, p.z);
+      setLabel(lbl, pulled ? 'back' : money(game.unit));
     }
-    lbl.visible = true;
-    lbl.position.set(c.x, FELT_Y + 0.035 + perStack * 0.0036, z);
-    setLabel(lbl, pulled ? 'back' : money(game.unit));
   }
   chipMesh.count = n; chipStripe.count = n;
   chipMesh.instanceMatrix.needsUpdate = true; chipStripe.instanceMatrix.needsUpdate = true;
   if (chipMesh.instanceColor) chipMesh.instanceColor.needsUpdate = true;
+}
+
+// ---------- active-hand highlight + result badges ----------
+function ringTexture(): THREE.CanvasTexture {
+  const c = document.createElement('canvas'); c.width = c.height = 256;
+  const ctx = c.getContext('2d')!;
+  ctx.strokeStyle = 'rgba(255, 214, 110, 0.95)'; ctx.lineWidth = 12;
+  ctx.shadowColor = '#ffcf5a'; ctx.shadowBlur = 22;
+  ctx.beginPath(); ctx.roundRect(18, 18, 220, 220, 40); ctx.stroke();
+  ctx.stroke();
+  const t = new THREE.CanvasTexture(c); t.colorSpace = THREE.SRGBColorSpace;
+  return t;
+}
+const highlightRings: Record<string, THREE.Mesh> = {};
+const ringTex = ringTexture();
+for (const spot of SPOTS) {
+  const m = new THREE.Mesh(new THREE.PlaneGeometry(0.62, 0.56), new THREE.MeshBasicMaterial({ map: ringTex, transparent: true, depthWrite: false }));
+  m.rotation.x = -Math.PI / 2;
+  m.visible = false;
+  m.renderOrder = 2;
+  scene.add(m);
+  highlightRings[spot] = m;
+}
+const badges: Record<string, THREE.Sprite> = {};
+function setBadge(s: THREE.Sprite, text: string, win: boolean) {
+  const c = s.userData.canvas as HTMLCanvasElement;
+  const key = text + win;
+  if (s.userData.key === key) return;
+  s.userData.key = key;
+  const ctx = c.getContext('2d')!;
+  ctx.clearRect(0, 0, c.width, c.height);
+  ctx.fillStyle = win ? 'rgba(18, 70, 36, 0.92)' : 'rgba(60, 18, 16, 0.92)';
+  ctx.beginPath(); ctx.roundRect(4, 4, c.width - 8, c.height - 8, 26); ctx.fill();
+  ctx.strokeStyle = win ? '#ffe08a' : '#d98a80'; ctx.lineWidth = 6; ctx.stroke();
+  ctx.fillStyle = '#fff8e6'; ctx.font = 'bold 44px Arial'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  ctx.fillText(text, c.width / 2, c.height / 2 + 2, c.width - 30);
+  (s.material.map as THREE.Texture).needsUpdate = true;
+}
+for (const spot of SPOTS) {
+  const b = labelSprite(512, 96);
+  b.scale.set(0.34, 0.064, 1);
+  b.visible = false;
+  badges[spot] = b;
+}
+
+function updateSpotMarkers() {
+  const deciding = (game.phase === 'decision1' || game.phase === 'decision2') && !busy;
+  const show = game.phase === 'showdown' && !busy;
+  for (const spot of SPOTS) {
+    const L = spotLayouts(game.handCount).find((l) => l.spot === spot);
+    const st = game.spots.find((s) => s.spot === spot);
+    const ring = highlightRings[spot];
+    const badge = badges[spot];
+    if (!L) { ring.visible = false; badge.visible = false; continue; }
+    const ctr = spotPoint(L, 0, 0.19);
+    ring.visible = Boolean(deciding && st && game.current?.spot === spot);
+    ring.position.set(ctr.x, FELT_Y + 0.0025, ctr.z);
+    ring.rotation.set(-Math.PI / 2, 0, -L.rot);
+    ring.scale.setScalar(L.scale * (game.handCount === 1 ? 1.15 : 1.0));
+    if (ring.visible) (ring.material as THREE.MeshBasicMaterial).opacity = 0.75 + 0.25 * Math.sin(performance.now() / 220);
+    badge.visible = Boolean(show && st?.result);
+    if (badge.visible && st?.result) {
+      const bp = spotPoint(L, 0, -0.1);
+      badge.position.set(bp.x, FELT_Y + 0.15, bp.z - 0.02);
+      const k = game.handCount === 1 ? 1.25 : 0.95;
+      badge.scale.set(0.34 * k, 0.064 * k, 1);
+      setBadge(badge, st.result.text, st.result.hand.odds > 0);
+    }
+  }
 }
 
 // ---------- board + 3D buttons ----------
@@ -461,7 +598,7 @@ frame.position.set(0, 0.95, -1.27);
 frame.scale.setScalar(0.74);
 scene.add(frame);
 
-type Action = 'deal' | 'pull' | 'ride' | 'next' | 'rebuy' | 'unit5' | 'unit25' | 'unit100' | 'mute';
+type Action = 'deal' | 'pull' | 'ride' | 'next' | 'rebuy' | 'unit5' | 'unit25' | 'unit100' | 'hands1' | 'hands2' | 'hands3' | 'mute';
 interface Btn3D { action: Action; mesh: THREE.Mesh; label: string; style: ButtonStyle; active: boolean; enabled: boolean }
 const buttons: Btn3D[] = [];
 const buttonRoot = new THREE.Group();
@@ -481,9 +618,13 @@ makeButton('unit5', '$5', 'chip', -0.66, 1.02, 0.02, 0.12, 0.07);
 makeButton('unit25', '$25', 'chip', -0.66, 0.93, 0.02, 0.12, 0.07);
 makeButton('unit100', '$100', 'chip', -0.66, 0.84, 0.02, 0.12, 0.07);
 makeButton('mute', 'SOUND', 'dark', 0.66, 1.02, 0.02, 0.14, 0.07);
+// hand-count toggle for VR (betting only)
+makeButton('hands1', '1H', 'dark', 0.585, 0.92, 0.02, 0.085, 0.065);
+makeButton('hands2', '2H', 'dark', 0.68, 0.92, 0.02, 0.085, 0.065);
+makeButton('hands3', '3H', 'dark', 0.775, 0.92, 0.02, 0.085, 0.065);
 makeButton('deal', 'DEAL', 'gold', 0, 0.99, 0.2, 0.24, 0.08);
-makeButton('pull', 'PULL BACK', 'red', -0.45, 0.83, 0.3, 0.25, 0.08);
-makeButton('ride', 'LET IT RIDE', 'green', 0.45, 0.83, 0.3, 0.25, 0.08);
+makeButton('pull', 'PULL BACK', 'red', -0.8, 0.93, 0.2, 0.22, 0.075); // floating over the side rail, clear of the side spots
+makeButton('ride', 'LET IT RIDE', 'green', 0.8, 0.93, 0.2, 0.22, 0.075);
 makeButton('next', 'NEXT HAND', 'gold', 0, 0.99, 0.2, 0.24, 0.08);
 makeButton('rebuy', 'REBUY $1,000', 'gold', 0, 0.99, 0.2, 0.28, 0.08);
 
@@ -507,8 +648,11 @@ try {
   const saved = Number(localStorage.getItem(SAVE_KEY));
   if (Number.isFinite(saved) && saved >= 0 && localStorage.getItem(SAVE_KEY) !== null) game.bankroll = saved;
 } catch { /* ignore */ }
+drawFeltMarks(game.handCount);
 const sfx = new Sfx();
-const cards = [new CardView(), new CardView(), new CardView(), new CardView(), new CardView()];
+const hole: Record<string, CardView[]> = { left: [new CardView(), new CardView(), new CardView()], center: [new CardView(), new CardView(), new CardView()], right: [new CardView(), new CardView(), new CardView()] };
+const communityViews = [new CardView(), new CardView()];
+let manualSeat = false; // user picked a seat during a decision: don't auto-follow until the next decision
 
 interface Tween { start: number; t: number; dur: number; delay: number; update: (k: number) => void; done?: () => void }
 let tweens: Tween[] = [];
@@ -518,11 +662,23 @@ const ease = (k: number) => 1 - Math.pow(1 - k, 3);
 
 function save() { try { localStorage.setItem(SAVE_KEY, String(game.bankroll)); } catch { /* ignore */ } }
 
-function slotFor(i: number) { return i < 3 ? PLAYER_SLOTS[i] : COMM_SLOTS[i - 3]; }
+
 
 function clearTable() {
-  cards.forEach((c) => { c.root.visible = false; c.lift = 0; });
-  for (let i = 0; i < 3; i++) { chipTarget[i] = 0; }
+  for (const spot of SPOTS) {
+    hole[spot].forEach((c) => { c.root.visible = false; c.lift = 0; });
+    for (let i = 0; i < 3; i++) chipTarget[spot][i] = 0;
+  }
+  communityViews.forEach((c) => { c.root.visible = false; c.lift = 0; });
+}
+
+function holePose(L: SpotLayout, i: number) {
+  const p = spotPoint(L, PLAYER_SLOTS[i].x, PLAYER_SLOTS[i].z);
+  return { x: p.x, z: p.z, rot: L.rot, scale: L.scale };
+}
+function commPose(i: number) {
+  const cs = game.handCount === 1 ? 1 : 0.8;
+  return { x: COMM_SLOTS[i].x * cs, z: COMM_SLOTS[i].z, rot: 0, scale: cs };
 }
 
 function dealHand() {
@@ -532,33 +688,43 @@ function dealHand() {
   sfx.chip();
   busy = true;
   save();
-  cards.forEach((c, i) => {
-    const card = i < 3 ? game.player[i] : game.community[i - 3];
+  clearTable();
+  drawFeltMarks(game.handCount);
+  let order = 0;
+  const fly = (c: CardView, card: Card, pose: { x: number; z: number; rot: number; scale: number }, faceUp: boolean, last: boolean) => {
     c.setCard(card);
     c.setFaceUp(false);
     c.lift = 0;
     c.root.visible = true;
     c.root.position.copy(SHOE_POS);
     c.root.rotation.y = 0.4;
-    const s = slotFor(i);
+    c.root.scale.setScalar(pose.scale);
     const from = SHOE_POS.clone();
-    tween(0.38, (k) => {
+    const delay = order * 0.11;
+    tween(0.36, (k) => {
       const e = ease(k);
-      c.root.position.lerpVectors(from, new THREE.Vector3(s.x, FELT_Y + 0.002 + (i >= 3 ? (i - 3) * 0 : 0), s.z), e);
+      c.root.position.lerpVectors(from, new THREE.Vector3(pose.x, FELT_Y + 0.002, pose.z), e);
       c.root.position.y += Math.sin(e * Math.PI) * 0.08;
-      c.root.rotation.y = 0.4 * (1 - e);
-    }, i * 0.16, () => sfx.card());
-    if (i < 3) {
-      tween(0.3, (k) => { c.flip.rotation.z = Math.PI * (1 - ease(k)); }, i * 0.16 + 0.4, () => { c.faceUp = true; if (i === 2) sfx.flip(); });
-    }
-  });
-  for (let i = 0; i < 3; i++) chipTarget[i] = 1;
-  tween(0.01, () => {}, 1.35, () => { busy = false; refresh(); });
+      c.root.rotation.y = 0.4 + (pose.rot - 0.4) * e;
+    }, delay, () => sfx.card());
+    if (faceUp) tween(0.28, (k) => { c.flip.rotation.z = Math.PI * (1 - ease(k)); }, delay + 0.38, () => { c.faceUp = true; if (last) sfx.flip(); });
+    order++;
+  };
+  // deal left -> center -> right, 3 cards each, then the 2 shared community cards face down
+  const total = game.spots.length * 3;
+  let dealt = 0;
+  for (const st of game.spots) {
+    const L = layoutFor(st.spot);
+    st.cards.forEach((card, i) => { dealt++; fly(hole[st.spot][i], card, holePose(L, i), true, dealt === total); });
+    for (let i = 0; i < 3; i++) chipTarget[st.spot][i] = 1;
+  }
+  game.community.forEach((card, i) => fly(communityViews[i], card, commPose(i), false, false));
+  tween(0.01, () => {}, order * 0.11 + 0.75, () => { busy = false; refresh(); followDecision(); });
   refresh();
 }
 
 function flipCommunity(idx: number, after: () => void) {
-  const c = cards[3 + idx];
+  const c = communityViews[idx];
   busy = true;
   tween(0.45, (k) => {
     c.flip.rotation.z = Math.PI * (1 - ease(k));
@@ -570,35 +736,50 @@ function decide(pull: boolean) {
   if (busy || (game.phase !== 'decision1' && game.phase !== 'decision2')) return;
   const first = game.phase === 'decision1';
   const idx = first ? 0 : 1;
+  const spot = game.current?.spot;
+  if (!spot) return;
   if (pull) game.pullBack(); else game.letItRide();
-  if (pull) { chipTarget[idx] = 0; sfx.pull(); } else sfx.click();
+  const kind = game.decideKind;
+  if (pull) { chipTarget[spot][idx] = 0; sfx.pull(); } else sfx.click();
   save();
+  manualSeat = false;
   refresh();
-  if (first) {
-    flipCommunity(0, () => { busy = false; refresh(); });
-  } else {
+  if (kind === 'flip1') {
+    flipCommunity(0, () => { busy = false; refresh(); followDecision(); });
+  } else if (kind === 'flip2') {
     flipCommunity(1, () => { busy = false; showResult(); });
+  } else {
+    followDecision();
   }
 }
 
 function showResult() {
-  const r = game.result;
-  if (!r) return;
+  if (game.phase !== 'showdown') return;
   save();
-  if (r.hand.odds > 0) {
-    sfx.win(r.hand.odds >= 11);
+  let anyWin = false, big = false;
+  for (const st of game.spots) {
+    const r = st.result;
+    if (!r || r.hand.odds <= 0) continue;
+    anyWin = true;
+    if (r.hand.odds >= 11) big = true;
+    const L = layoutFor(st.spot);
     for (const i of r.hand.winning) {
-      const c = cards[i];
+      const c = i < 3 ? hole[st.spot][i] : communityViews[i - 3];
+      const base = c.root.scale.x;
       tween(0.35, (k) => { c.lift = ease(k) * 0.012; c.root.position.y = FELT_Y + 0.002 + c.lift; });
+      void base; void L;
     }
-  } else sfx.lose();
+  }
+  if (anyWin) sfx.win(big); else sfx.lose();
   refresh();
+  followDecision();
 }
 
 function nextHand() {
   if (busy || game.phase !== 'showdown') return;
   game.nextHand();
   clearTable();
+  manualSeat = false;
   sfx.click();
   refresh();
 }
@@ -624,6 +805,11 @@ function setUnit(u: number) {
   if (game.setUnit(u)) { sfx.chip(); refresh(); }
 }
 
+function setHands(n: number) {
+  if (busy) return;
+  if (game.setHandCount(n)) { sfx.chip(); drawFeltMarks(game.handCount); refresh(); }
+}
+
 function act(a: Action) {
   sfx.unlock();
   switch (a) {
@@ -635,6 +821,9 @@ function act(a: Action) {
     case 'unit5': setUnit(5); break;
     case 'unit25': setUnit(25); break;
     case 'unit100': setUnit(100); break;
+    case 'hands1': setHands(1); break;
+    case 'hands2': setHands(2); break;
+    case 'hands3': setHands(3); break;
     case 'mute': sfx.toggle(); refresh(); break;
   }
 }
@@ -647,12 +836,12 @@ function refresh() {
   const deciding = p === 'decision1' || p === 'decision2';
   const show = p === 'showdown';
   const rebuyNeeded = game.needsRebuy;
-  const total = 3 * game.unit;
+  const total = game.dealCost;
 
   $('bankroll').textContent = money(game.bankroll);
   $('stake').textContent = money(betting ? 0 : game.activeStake);
   let status = game.message;
-  if (busy && p === 'decision1' && cards[0].root.visible) status = 'dealing…';
+  if (busy && p === 'decision1' && SPOTS.some((sp) => hole[sp][0].root.visible)) status = 'dealing…';
   if (busy && p === 'showdown') status = 'flipping the last card…';
   $('status').textContent = status;
 
@@ -673,6 +862,13 @@ function refresh() {
   nextBtn.hidden = !show || rebuyNeeded || busy;
   rebuyBtn.hidden = !(rebuyNeeded && !busy);
   ($('mute') as HTMLButtonElement).textContent = sfx.muted ? 'sound off' : 'sound on';
+  for (const b of document.querySelectorAll<HTMLButtonElement>('#hands button')) {
+    const n = Number(b.dataset.hands);
+    b.classList.toggle('sel', n === game.handCount);
+    b.disabled = !betting || busy;
+    b.hidden = !betting;
+  }
+  ($('hands') as HTMLElement).hidden = !betting;
 
   // 3D buttons
   for (const b of buttons) {
@@ -683,6 +879,11 @@ function refresh() {
         break;
       }
       case 'mute': refreshButton(b, sfx.muted ? 'MUTED' : 'SOUND', true, true); break;
+      case 'hands1': case 'hands2': case 'hands3': {
+        const n = Number(b.action.slice(5));
+        refreshButton(b, n + 'H', betting, !busy, n === game.handCount);
+        break;
+      }
       case 'deal': refreshButton(b, 'DEAL ' + money(total), betting && !rebuyNeeded, game.canDeal); break;
       case 'pull': refreshButton(b, p === 'decision2' ? 'PULL BACK 2' : 'PULL BACK 1', deciding, !busy); break;
       case 'ride': refreshButton(b, 'LET IT RIDE', deciding, !busy); break;
@@ -695,14 +896,24 @@ function refresh() {
   let head = 'PLACE 3 EQUAL BETS, THEN DEAL';
   let detail = 'bankroll ' + money(game.bankroll) + '  ·  ' + money(game.unit) + ' per circle';
   let highlight: string | null = null;
-  if (p === 'decision1') { head = 'YOUR 3 CARDS: PULL BACK BET 1 OR LET IT RIDE'; detail = 'on table ' + money(game.activeStake) + '  ·  bankroll ' + money(game.bankroll); }
-  if (p === 'decision2') { head = 'FIRST COMMUNITY CARD: PULL BACK BET 2 OR LET IT RIDE'; detail = 'on table ' + money(game.activeStake) + '  ·  bankroll ' + money(game.bankroll); }
-  if (show && game.result && !busy) {
-    head = game.result.text.toUpperCase();
-    detail = 'bankroll ' + money(game.bankroll) + (rebuyNeeded ? '  ·  rebuy $1,000 to keep playing' : '  ·  press next hand');
-    highlight = game.result.hand.name;
+  const multi = game.spots.length > 1;
+  const cur = game.current;
+  const handTag = multi && cur ? 'HAND ' + (game.activeIndex + 1) + '/' + game.spots.length + ' (' + cur.spot.toUpperCase() + '): ' : '';
+  if (p === 'decision1') { head = handTag + (multi ? '' : 'YOUR 3 CARDS: ') + 'PULL BACK BET 1 OR LET IT RIDE'; detail = 'on table ' + money(game.activeStake) + '  ·  bankroll ' + money(game.bankroll); }
+  if (p === 'decision2') { head = handTag + (multi ? '' : 'FIRST COMMUNITY CARD: ') + 'PULL BACK BET 2 OR LET IT RIDE'; detail = 'on table ' + money(game.activeStake) + '  ·  bankroll ' + money(game.bankroll); }
+  if (show && !busy && game.spots.length) {
+    if (!multi && game.spots[0].result) {
+      head = game.spots[0].result.text.toUpperCase();
+      highlight = game.spots[0].result.hand.name;
+    } else {
+      head = game.spots.map((st) => st.spot.toUpperCase() + ': ' + (st.result && st.result.hand.odds > 0 ? st.result.hand.name.toUpperCase() + ' +' + money(st.result.returned) : 'NO WIN')).join('  ·  ');
+    }
+    const net = game.roundNet;
+    detail = 'paid ' + money(game.roundReturned) + '  ·  round net ' + (net >= 0 ? '+' : '−') + money(Math.abs(net)) + '  ·  bankroll ' + money(game.bankroll) + (rebuyNeeded ? '  ·  rebuy $1,000' : '');
   }
   if (rebuyNeeded && betting) { head = 'OUT OF CHIPS'; detail = 'press rebuy $1,000'; }
+  else if (betting && !game.canDeal) { head = 'NOT ENOUGH CHIPS FOR ' + game.handCount + (game.handCount === 1 ? ' HAND' : ' HANDS'); detail = 'lower the bet, pick fewer hands, or reset $1,000'; }
+  else if (betting) { detail = game.handCount + (game.handCount === 1 ? ' hand' : ' hands') + '  ·  ' + money(game.unit) + ' per circle  ·  deal ' + money(game.dealCost); }
   board.draw(head, detail, highlight);
 
   // banner (phone/desktop)
@@ -822,7 +1033,7 @@ canvas.addEventListener('contextmenu', (e) => e.preventDefault());
 
 // ---------- seat / stand / walk HUD ----------
 for (const b of document.querySelectorAll<HTMLButtonElement>('#viewbar [data-seat]')) {
-  b.addEventListener('click', () => { sfx.unlock(); sitAt(b.dataset.seat as SeatId); });
+  b.addEventListener('click', () => { sfx.unlock(); manualSeat = true; sitAt(b.dataset.seat as SeatId); });
 }
 $('stand').addEventListener('click', () => { sfx.unlock(); standUp(); });
 $('sit').addEventListener('click', () => { sfx.unlock(); sitAt(seat); });
@@ -879,6 +1090,7 @@ $('rebuy').addEventListener('click', () => act('rebuy'));
 $('reset').addEventListener('click', () => { sfx.unlock(); resetBankroll(); });
 $('mute').addEventListener('click', () => act('mute'));
 for (const b of document.querySelectorAll<HTMLButtonElement>('#chips .chip')) b.addEventListener('click', () => setUnit(Number(b.dataset.unit)));
+for (const b of document.querySelectorAll<HTMLButtonElement>('#hands button')) b.addEventListener('click', () => { sfx.unlock(); setHands(Number(b.dataset.hands)); });
 $('paytable-btn').addEventListener('click', () => { $('paytable').hidden = false; });
 $('paytable-close').addEventListener('click', () => { $('paytable').hidden = true; });
 $('paytable').addEventListener('click', (e) => { if (e.target === $('paytable')) $('paytable').hidden = true; });
@@ -1009,12 +1221,13 @@ renderer.setAnimationLoop(() => {
     }
     tweens = keep;
   }
-  for (let i = 0; i < 3; i++) {
-    const t = chipTarget[i];
-    chipAnim[i] += (t - chipAnim[i]) * Math.min(1, dt * 8);
-    if (Math.abs(t - chipAnim[i]) < 0.002) chipAnim[i] = t;
+  for (const spot of SPOTS) for (let i = 0; i < 3; i++) {
+    const t = chipTarget[spot][i];
+    chipAnim[spot][i] += (t - chipAnim[spot][i]) * Math.min(1, dt * 8);
+    if (Math.abs(t - chipAnim[spot][i]) < 0.002) chipAnim[spot][i] = t;
   }
   updateChips();
+  updateSpotMarkers();
   updateView(dt);
   if (renderer.xr.isPresenting) updateXrPointers();
   renderer.render(scene, camera);
@@ -1026,7 +1239,7 @@ loadModels().then(() => {
   $('loading').hidden = true;
   (window as any).__LIR__ = {
     state: () => ({ ...game.snapshot(), busy, drawCalls: renderer.info.render.calls, triangles: renderer.info.render.triangles, models: { ...modelsLoaded }, muted: sfx.muted, chipsVisible: chipMesh.count }),
-    rig: (cards5: string[]) => { game.rigged = cards5.map(parseCard); },
+    rig: (cardsN: string[]) => { game.rigged = cardsN.map(parseCard); },
     act,
     reset: resetBankroll,
     buttons: () => buttons.filter((b) => b.mesh.visible).map((b) => {

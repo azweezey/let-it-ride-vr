@@ -65,6 +65,18 @@ async function stickDrag(ctx, page, dx, dy, holdMs) {
   await send('touchEnd', []);
   await cdp.detach();
 }
+// hold a movement key until the camera satisfies pred (headless swiftshader frame rate varies), then release
+async function holdKeyUntil(page, key, pred, maxMs = 8000) {
+  await page.keyboard.down(key);
+  const t0 = Date.now();
+  while (Date.now() - t0 < maxMs) {
+    const vw = await view(page);
+    if (pred(vw)) break;
+    await page.waitForTimeout(50);
+  }
+  await page.keyboard.up(key);
+  await page.waitForTimeout(100);
+}
 function hudLayout(page) {
   return page.evaluate(() => {
     const els = [...document.querySelectorAll('#top button, #top .stat, #bottom button, #viewbar button, #stick')].filter((e) => e.getBoundingClientRect().width > 0 && !e.hidden);
@@ -89,12 +101,102 @@ for (const rel of ['', 'models/poker-table.glb', 'models/casino-props.glb']) {
 
 const browser = await chromium.launch({ executablePath: '/usr/bin/google-chrome', args: ['--use-gl=angle', '--use-angle=swiftshader', '--enable-unsafe-swiftshader'] });
 try {
+
+  // ---------- 3-hand rounds (default mode) ----------
+  const RIG3 = ['2D', '5D', '9D', '9C', '9H', '3H', 'TC', 'TD', '3S', 'JD', 'KD'];
+  // left 2D 5D 9D + JD KD flush; center 9C 9H 3H + JD KD pair of 9s; right TC TD 3S + JD KD pair of 10s
+  async function threeHandRound(page, label, tap, shotDecision, shotShow) {
+    await boot(page);
+    let s = await state(page);
+    check(label + ': starts in 3-hand mode by default', s.handCount === 3 && s.dealCost === 225 && (await page.$eval('#hands [data-hands="3"]', (e) => e.classList.contains('sel'))), 'handCount=' + s.handCount);
+    check(label + ': deal button shows $225 (3 hands x 3 x $25)', (await page.textContent('#deal')).trim() === 'deal $225', await page.textContent('#deal'));
+    await tap('#hands [data-hands="1"]');
+    s = await state(page);
+    const c1 = s.handCount === 1 && s.dealCost === 75;
+    await tap('#hands [data-hands="2"]');
+    s = await state(page);
+    const c2 = s.handCount === 2 && s.dealCost === 150;
+    await tap('#hands [data-hands="3"]');
+    s = await state(page);
+    check(label + ': 1h / 2h / 3h switching works while betting ($75 / $150 / $225)', c1 && c2 && s.handCount === 3 && s.dealCost === 225);
+    await page.evaluate((r) => window.__LIR__.rig(r), RIG3);
+    await tap('#deal');
+    await waitIdle(page, 'decision1');
+    await page.waitForTimeout(700);
+    s = await state(page);
+    const all = [...s.spots.flatMap((x) => x.cards), ...s.community];
+    check(label + ': deal takes $225 (bankroll $775), 3 spots left/center/right', s.bankroll === 775 && s.spots.map((x) => x.spot).join() === 'left,center,right', 'bankroll=' + s.bankroll);
+    check(label + ': 9 hole cards + 2 community, all unique, community face-down', all.length === 11 && new Set(all).size === 11 && s.spots.every((x) => x.cards.length === 3) && !s.revealed[0] && !s.revealed[1], all.join(' '));
+    check(label + ': chips on felt for 3 hands (9 stacks)', s.chipsVisible === 27, 'chip instances=' + s.chipsVisible);
+    check(label + ': decision starts on left hand', s.currentSpot === 'left' && /hand 1\/3 \(left\)/.test(s.message), s.message);
+    check(label + ': hand selector hidden during the round', !(await page.isVisible('#hands')));
+    check(label + ': draw calls < 150 during 3-hand round', s.drawCalls < 150, 'drawCalls=' + s.drawCalls + ', triangles=' + s.triangles);
+    if (label === 'desktop') await page.screenshot({ path: path.join(proofDir, 'desktop-3hand.png') });
+    if (shotDecision) await page.screenshot({ path: path.join(proofDir, shotDecision) });
+    if (label === 'phone') {
+      const vw = await view(page);
+      check('phone: decision glides to the left seat for hand 1/3', vw.mode === 'sit' && vw.seat === 'left', 'seat=' + vw.seat);
+    }
+    // decision 1: left ride, center pull, right ride
+    await tap('#ride'); await waitIdle(page, 'decision1');
+    s = await state(page);
+    check(label + ': left lets bet 1 ride -> now deciding center (hand 2/3)', s.phase === 'decision1' && s.currentSpot === 'center' && s.spots[0].bets[0] === true && s.bankroll === 775, s.message);
+    if (label === 'phone') check('phone: camera follows to center seat for hand 2/3', (await view(page)).seat === 'center');
+    await tap('#pull'); await waitIdle(page, 'decision1');
+    s = await state(page);
+    check(label + ': center pulls back bet 1 (+$25) -> now deciding right (hand 3/3)', s.currentSpot === 'right' && s.spots[1].bets[0] === false && s.spots[0].bets[0] === true && s.bankroll === 800, 'bankroll=' + s.bankroll);
+    if (label === 'phone') check('phone: camera follows to right seat for hand 3/3', (await view(page)).seat === 'right');
+    await tap('#ride'); await waitIdle(page, 'decision2');
+    s = await state(page);
+    check(label + ': after last decision 1, community card 1 flips and decision 2 starts at left', s.phase === 'decision2' && s.revealed[0] && !s.revealed[1] && s.currentSpot === 'left', s.message);
+    // decision 2: left pull, center ride, right pull
+    await tap('#pull'); await waitIdle(page, 'decision2');
+    s = await state(page);
+    check(label + ': left pulls back bet 2 (+$25) -> center', s.phase === 'decision2' && s.currentSpot === 'center' && s.spots[0].bets[1] === false && s.bankroll === 825, 'bankroll=' + s.bankroll);
+    await tap('#ride'); await waitIdle(page, 'decision2');
+    s = await state(page);
+    check(label + ': center lets bet 2 ride -> right', s.currentSpot === 'right' && s.spots[1].bets[1] === true);
+    await tap('#pull'); await waitIdle(page, 'showdown');
+    await page.waitForTimeout(800);
+    s = await state(page);
+    const [L, C, R] = s.spots;
+    check(label + ': showdown reveals community card 2', s.phase === 'showdown' && s.revealed[1]);
+    check(label + ': left flush 8:1 with 2 active bets -> +$450', L.result?.name === 'Flush' && L.result.returned === 450, L.result?.text);
+    check(label + ': center pair of 9s -> no win', C.result?.odds === 0 && C.result.returned === 0, C.result?.text);
+    check(label + ': right pair of 10s 1:1 with 2 active bets -> +$100', R.result?.odds === 1 && R.result.returned === 100, R.result?.text);
+    check(label + ': bankroll $1,400, paid $550, round net +$400', s.bankroll === 1400 && s.roundReturned === 550 && s.roundNet === 400, 'bankroll=' + s.bankroll + ' paid=' + s.roundReturned + ' net=' + s.roundNet);
+    const status = await page.textContent('#status');
+    check(label + ': status lists all 3 hand results + net', /left Flush \+\$450/.test(status) && /center no win/.test(status) && /right Pair of 10s \+\$100/.test(status) && /net \+\$400/.test(status), status);
+    if (label === 'phone') check('phone: showdown returns to the center overview seat', (await view(page)).seat === 'center');
+    if (shotShow) await page.screenshot({ path: path.join(proofDir, shotShow) });
+    check(label + ': next hand button shown', await page.isVisible('#next'));
+    await tap('#next'); await waitIdle(page, 'betting');
+    s = await state(page);
+    check(label + ': next hand -> betting, still 3h, bankroll kept', s.phase === 'betting' && s.handCount === 3 && s.bankroll === 1400);
+    // bankroll guard: 3h at $100 needs $900
+    await tap('#chips [data-unit="100"]');
+    s = await state(page);
+    check(label + ': 3h at $100 ($900) blocked with $1,400? no, allowed', s.unit === 100 && s.canDeal === true);
+    await page.evaluate(() => { localStorage.setItem('lir-bankroll-v1', '500'); });
+    await page.reload(); await page.waitForFunction(() => Boolean(window.__LIR__), null, { timeout: 90000 });
+    s = await state(page);
+    await tap('#chips [data-unit="100"]');
+    s = await state(page);
+    check(label + ': bankroll $500 < $900 for 3h at $100 -> deal disabled, bankroll unchanged', s.canDeal === false && (await page.isDisabled('#deal')) && s.bankroll === 500, 'canDeal=' + s.canDeal);
+    await tap('#hands [data-hands="1"]');
+    await tap('#chips [data-unit="25"]');
+    s = await state(page);
+    check(label + ': fewer hands (1h at $25 = $75) makes deal available again', s.canDeal === true && !(await page.isDisabled('#deal')));
+    await page.evaluate(() => localStorage.removeItem('lir-bankroll-v1'));
+  }
+
   // ---------- desktop: full hand ----------
   const ctx = await browser.newContext({ viewport: { width: 1280, height: 800 } });
   const page = await ctx.newPage();
   const errors = [];
   watch(page, errors);
   await boot(page);
+  await page.click('#hands [data-hands="1"]');
   let s = await state(page);
   check('boots: betting phase, bankroll $1,000, unit $25', s.phase === 'betting' && s.bankroll === 1000 && s.unit === 25, JSON.stringify({ phase: s.phase, bankroll: s.bankroll }));
   check('both Sculta .glb models loaded', s.models['poker-table.glb'] && s.models['casino-props.glb'], JSON.stringify(s.models));
@@ -172,6 +274,7 @@ try {
 
   // desktop seat / look / zoom / stand + walk controls
   await boot(page);
+  await page.click('#hands [data-hands="1"]');
   let vw = await view(page);
   check('desktop: starts seated at center, walk thumbstick hidden', vw.mode === 'sit' && vw.seat === 'center' && !vw.stickVisible && await page.isVisible('#stand'), JSON.stringify(vw));
   const dCenter = { ...vw };
@@ -211,20 +314,22 @@ try {
   vw = await view(page);
   check('desktop: Stand / Walk switches to standing mode and shows the thumbstick + Sit', vw.mode === 'walk' && vw.y > 1.6 && vw.stickVisible && await page.isVisible('#sit') && !(await page.isVisible('#stand')), JSON.stringify({ mode: vw.mode, y: vw.y, z: vw.z }));
   const w0 = await view(page);
-  await page.keyboard.down('w'); await page.waitForTimeout(700); await page.keyboard.up('w'); await page.waitForTimeout(100);
+  const w0z = w0.z;
+  await holdKeyUntil(page, 'w', (vw) => vw.z < w0z - 0.6);
   const w1 = await view(page);
-  await page.keyboard.down('d'); await page.waitForTimeout(500); await page.keyboard.up('d'); await page.waitForTimeout(100);
+  const w1x = w1.x;
+  await holdKeyUntil(page, 'd', (vw) => vw.x > w1x + 0.4);
   const w2 = await view(page);
   check('desktop: WASD walks (W moves forward, D strafes right)', w1.z < w0.z - 0.4 && w2.x > w1.x + 0.3, 'z ' + w0.z.toFixed(2) + ' -> ' + w1.z.toFixed(2) + ', x ' + w1.x.toFixed(2) + ' -> ' + w2.x.toFixed(2));
   await page.click('#sit'); await settle(page);
   await page.click('#stand'); await settle(page); // restart standing straight behind the table, facing it
-  await page.keyboard.down('ArrowUp'); await page.waitForTimeout(5000); await page.keyboard.up('ArrowUp'); await page.waitForTimeout(100);
+  await page.keyboard.down('ArrowUp'); await page.waitForTimeout(5000); await page.keyboard.up('ArrowUp'); await page.waitForTimeout(100); // long hold: must stop at the table
   const w3 = await view(page);
   check('desktop: walking straight into the table stops at the table keep-out (no walking through the felt)', w3.z > 0.8 && w3.z < 1.0 && Math.abs(w3.x) < 0.01, 'x=' + w3.x.toFixed(2) + ', z=' + w3.z.toFixed(2));
   // walk around to the dealer side
-  await page.keyboard.down('a'); await page.waitForTimeout(1300); await page.keyboard.up('a');
-  await page.keyboard.down('w'); await page.waitForTimeout(1500); await page.keyboard.up('w');
-  await page.keyboard.down('d'); await page.waitForTimeout(1300); await page.keyboard.up('d'); await page.waitForTimeout(100);
+  await holdKeyUntil(page, 'a', (vw) => vw.x < -1.7);
+  await holdKeyUntil(page, 'w', (vw) => vw.z < -1.0);
+  await holdKeyUntil(page, 'd', (vw) => vw.x > -0.3);
   const w4 = await view(page);
   check('desktop: can walk around the table to the dealer side', w4.z < -0.8 && Math.hypot(w4.x, w4.z) > 1.0, 'x=' + w4.x.toFixed(2) + ', z=' + w4.z.toFixed(2));
   await page.click('#sit');
@@ -243,6 +348,8 @@ try {
   check('bankroll persists across reloads', (await state(page)).bankroll === 1234);
   await page.evaluate(() => localStorage.removeItem('lir-bankroll-v1'));
   check('desktop: 0 console errors, page errors, failed requests', errors.length === 0, errors.join(' | '));
+  await threeHandRound(page, 'desktop', (sel) => page.click(sel), null, null);
+  check('desktop 3-hand: 0 console errors', errors.length === 0, errors.join(' | '));
   await ctx.close();
 
   // ---------- phone 390x844 ----------
@@ -251,6 +358,7 @@ try {
   const merrors = [];
   watch(mp, merrors);
   await boot(mp);
+  await mp.tap('#hands [data-hands="1"]');
   await mp.evaluate(() => window.__LIR__.rig(['2D', '5D', '9D', 'JD', 'KD']));
   await mp.tap('#deal');
   await waitIdle(mp, 'decision1');
@@ -275,6 +383,7 @@ try {
 
   // phone seat / look / zoom / stand + walk controls (touch)
   await boot(mp);
+  await mp.tap('#hands [data-hands="1"]');
   await mp.evaluate(() => window.__LIR__.rig(['2D', '5D', '9D', 'JD', 'KD']));
   await mp.tap('#deal');
   await waitIdle(mp, 'decision1');
@@ -364,6 +473,8 @@ try {
   check('phone: draw calls <= 150 while seated', s.drawCalls <= 150, 'drawCalls=' + s.drawCalls);
 
   check('phone: 0 console errors, page errors, failed requests', merrors.length === 0, merrors.join(' | '));
+  await threeHandRound(mp, 'phone', (sel) => mp.tap(sel), 'phone-3hand-decision.png', 'phone-3hand-showdown.png');
+  check('phone 3-hand: 0 console errors', merrors.length === 0, merrors.join(' | '));
   await mctx.close();
 
   // ---------- WebXR session request ----------
